@@ -298,11 +298,13 @@ class SignalAdapter(BasePlatformAdapter):
         """Listen for SSE events from signal-cli daemon, reconnecting with jittered backoff."""
         url = f"{self.http_url}/api/v1/events?account={quote(self.account, safe='')}"
         backoff = SSE_RETRY_DELAY_INITIAL
+        last_response = None
         while self._running:
             try:
                 logger.debug("Signal SSE: connecting to %s", url)
                 async with self.client.stream("GET", url, headers={"Accept": "text/event-stream"},
                                               timeout=None) as response:
+                    last_response = response
                     self._sse_response = response
                     backoff = SSE_RETRY_DELAY_INITIAL  # Reset on successful connection
                     self._last_sse_activity = time.time()
@@ -327,7 +329,10 @@ class SignalAdapter(BasePlatformAdapter):
             if self._running:
                 await asyncio.sleep(backoff + backoff * 0.2 * random.random())  # 20% jitter vs thundering herd
                 backoff = min(backoff * 2, SSE_RETRY_DELAY_MAX)
-        self._sse_response = None
+        # Only clear the handle if it still points at this task's (dead) stream,
+        # so a replacement listener started by _force_reconnect is not clobbered.
+        if self._sse_response is last_response:
+            self._sse_response = None
 
     async def _health_monitor(self) -> None:
         """Monitor SSE connection health and force reconnect if stale."""
@@ -344,21 +349,36 @@ class SignalAdapter(BasePlatformAdapter):
                 logger.warning("Signal: health check error: %s, forcing reconnect", e)
                 self._force_reconnect()
                 continue
-            if resp.status_code == 200:  # daemon alive but SSE quiet — reset activity to avoid repeated warnings
-                self._last_sse_activity = time.time()
-                logger.debug("Signal: daemon healthy, SSE idle")
+            if resp.status_code == 200:
+                # Daemon alive but SSE silent for > threshold: the stream is dead.
+                # A live stream carries periodic keepalive comments, so sustained
+                # silence cannot be a quiet account. Force a listener restart
+                # instead of resetting activity — the old reset masked a stale
+                # listener that had never reconnected, silently dropping all
+                # inbound messages (observed 2026-11-08: daemon container
+                # recreation, then no inbound for days until gateway restart).
+                logger.warning("Signal: daemon healthy but SSE silent, restarting listener")
+                self._force_reconnect()
             else:
                 logger.warning("Signal: health check failed (%d), forcing reconnect", resp.status_code)
                 self._force_reconnect()
 
     def _force_reconnect(self) -> None:
-        """Force SSE reconnection by closing the current response."""
-        if self._sse_response and not self._sse_response.is_stream_consumed:
-            with suppress(Exception):
-                task = asyncio.create_task(self._sse_response.aclose())
-                self._background_tasks.add(task)
-                task.add_done_callback(self._background_tasks.discard)
-            self._sse_response = None
+        """Force SSE reconnection.
+
+        Cancels the current listener task and spawns a fresh one. Closing the
+        in-flight response alone is NOT sufficient: a listener blocked in
+        ``aiter_text()`` may never observe the close (observed 2026-11-08: the
+        stale stream was closed after a daemon restart, but the listener never
+        woke up and never reconnected). Cancelling the task is delivered at its
+        next await point and reliably unblocks it.
+        """
+        old = self._sse_task
+        self._sse_task = None
+        if old is not None and not old.done():
+            old.cancel()
+        if self._running:
+            self._sse_task = asyncio.create_task(self._sse_listener())
 
     def _unwrap_sync_message(self, envelope_data: dict) -> Optional[dict]:
         """Promote a "Note to Self" / group sync-sent to a dataMessage envelope; None for other
