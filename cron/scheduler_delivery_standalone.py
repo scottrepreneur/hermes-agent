@@ -54,6 +54,7 @@ def _standalone_send(
             timeout=send_timeout)
 
     def _warned(msg: str) -> tuple[None, str]:
+        t.report_native_state = "none"  # no coroutine was dispatched
         logger.warning("Job '%s': %s", job["id"], msg)
         return None, msg
 
@@ -63,7 +64,9 @@ def _standalone_send(
         # An exception escaping the sender says nothing about what already went out, unless it
         # proves the request never left.
         from gateway.platforms._shared import request_never_left
-        t.standalone_in_flight = t.standalone_in_flight or not request_never_left(e)
+        never_left = request_never_left(e)
+        t.report_native_state = "none" if never_left else "uncertain"
+        t.standalone_in_flight = t.standalone_in_flight or not never_left
         return None, msg
 
     def _in_flight(seconds: float) -> tuple[None, str]:

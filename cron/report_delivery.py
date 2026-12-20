@@ -124,7 +124,7 @@ def _report_delivery_ticket(
             if not reports.start_native(ticket):
                 return reports.Ticket("accepted", ticket.key, ticket.home)
         except reports.ReportDeliveryRetry:
-            ticket = reports.Ticket("retry", ticket.key, ticket.home)
+            ticket = reports.Ticket("retry", ticket.key, ticket.home, ticket.persisted)
     if ticket.action == "retry":
         job["_report_delivery_retry"] = True
         job["_report_delivery_persisted"] = ticket.persisted
@@ -136,6 +136,63 @@ def _report_delivery_ticket(
     elif ticket.action == "accepted":
         unverified.append("report provider custody (remote receipt pending)")
     return ticket
+
+
+def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
+    """``_deliver_result`` outcome when no target resolved: None (not a failure) for ``local`` and
+    origin-less ``origin`` (CLI jobs never capture an origin — a spurious error every run), else
+    an error string carrying ``skipped`` (destinations whose platform plugin is not loaded)."""
+    from cron.scheduler_delivery import _normalize_deliver_value, _delivery_lane_value
+
+    deliver_value = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
+    if deliver_value == "local":
+        return None
+    if deliver_value == "origin" and not skipped:
+        logger.info(
+            # deliver=origin with no resolvable origin and no configured home channels: treat as local
+            # rather than reporting an error. CLI-created jobs never capture a {platform, chat_id} origin,
+            # so failing here would make every CLI `deliver=origin` (or auto-detect) job emit a spurious "no
+            # delivery target resolved" error on every run (#43014). The output is still persisted in
+            # last_output for `cron list`/resume.
+            "Job '%s': deliver=origin but no origin or home channels — "
+            "skipping delivery (output saved in last_output)",
+            job.get("name", job.get("id", "?")))
+        return None
+    msg = "; ".join([f"no delivery target resolved for deliver={deliver_value}", *skipped])
+    logger.warning("Job '%s': %s", job["id"], msg)
+    return msg
+
+
+def _deliver_native_report(t, ticket, text, media, errors, unverified):
+    """Checkpoint only full success; retain uncertain sends without replay/fallback."""
+    from cron import scheduler_delivery as sd
+
+    t.report_native_state = "uncertain" if t.live_adapter_ready else "none"
+    target_errors = []
+    delivered = False
+    try:
+        if t.live_adapter_ready:
+            delivered = sd._deliver_via_live_adapter(
+                t, text, media, target_errors=target_errors,
+                delivery_errors=errors, unverified_targets=unverified)
+        if not delivered and t.report_native_state == "none":
+            t.report_native_state = "uncertain"
+            delivered = bool(sd._deliver_standalone(t, text, media, target_errors, errors))
+        elif not delivered:
+            errors.extend(target_errors)
+    except Exception:
+        # A raised call is not proof that no chunk reached the remote target.
+        t.report_native_state = "uncertain"
+    if t.report_native_state == "delivered":
+        reports.finish_native(ticket)
+    else:
+        if t.report_native_state == "none" and not delivered:
+            reports.finish_native(ticket, failed=True)
+        t.job["_report_delivery_retry"] = True
+        t.job["_report_delivery_persisted"] = True
+        errors.append("Native report pending; reconciliation required" if t.report_native_state != "none"
+                      else "Native report not sent; retry retained")
+    return bool(delivered)
 
 
 def _cron_delivery_notify_enabled(cfg: Optional[dict]) -> bool:
