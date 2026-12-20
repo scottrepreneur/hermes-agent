@@ -1770,6 +1770,28 @@ def _prepare_target_delivery(
         deferred_report_thread=deferred_report_thread)
 
 
+def _exclusive_build_result(job, content, source, for_failure):
+    # This is a logical custody destination, never a messaging adapter. Do not
+    # resolve deliver/failure_deliver, mirror, open a thread, or claim a native lane.
+    from gateway.platforms.base import BasePlatformAdapter
+    media, text = BasePlatformAdapter.extract_media(content)
+    if media:
+        job['_report_delivery_retry'] = True
+        job['_delivery_reached_none'] = True
+        return 'Build admission refused: attachment custody not established; reconcile source output'
+    job['report_delivery'] = {'mode': 'replace', 'provider': 'wallabag',
+                              'options': {'source': source, 'job_id': job['id']}}
+    target = {'platform': 'report-provider', 'chat_id': 'wallabag', 'transport': 'exclusive'}
+    errors = []
+    ticket = _report_delivery_ticket(job, target, _redact_cron_payload(text, 'delivery content'),
+                                     [], for_failure, errors, [])
+    job['_delivery_reached_none'] = ticket.action != 'accepted'
+    if ticket.action == 'accepted':
+        return None
+    job['_report_delivery_retry'] = True
+    return '; '.join(errors) or 'Exclusive Build report not acknowledged'
+
+
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
@@ -1783,6 +1805,10 @@ def _deliver_result(
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     skipped: list = []
+    from cron.local_build_owners import lookup
+    exclusive_source = lookup(job.get("id"))
+    if exclusive_source is not None:
+        return _exclusive_build_result(job, content, exclusive_source, for_failure)
     targets = _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped)
     if not targets:
         job["_delivery_reached_none"] = (

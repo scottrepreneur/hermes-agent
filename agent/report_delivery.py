@@ -203,7 +203,25 @@ def _envelope(payload):
 def _attempt(home, key, payload, settings):
     # Exact-slot lookup deliberately has no global/other-profile fallback.
     provider = _registry.snapshot_registration(settings["provider"], scope=home)
-    answer = _bounded(provider, _envelope(payload), settings["options"])
+    envelope = _envelope(payload)
+    if dict(envelope.target).get('transport') == 'exclusive':
+        if provider is None:
+            return Admission('retry')
+        with _db(home) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            # A legacy native lane may already have sent this occurrence under
+            # the previous target. Never replace a possible prior delivery.
+            prior = conn.execute("SELECT 1 FROM lanes WHERE key<>? AND native IN ('sending','sent') AND json_extract(payload,'$.producer')=? AND json_extract(payload,'$.event_id')=? LIMIT 1", (key, envelope.producer, envelope.event_id)).fetchone()
+            claimed = not prior and conn.execute("UPDATE lanes SET alternate='reconcile' WHERE key=? AND alternate='pending'", (key,)).rowcount == 1
+        if not claimed:
+            return Admission('retry')
+        answer = _bounded(provider, envelope, settings['options'])
+        if answer.action != 'accepted' or not answer.external_key:
+            return Admission('retry')  # ambiguous/refused: keep immutable custody for reconciliation
+        with _db(home) as conn:
+            conn.execute("UPDATE lanes SET alternate='accepted', external_key=? WHERE key=? AND alternate='reconcile'", (answer.external_key, key))
+        return answer
+    answer = _bounded(provider, envelope, settings["options"])
     if answer.action != "retry":
         with _db(home) as conn:
             conn.execute(
