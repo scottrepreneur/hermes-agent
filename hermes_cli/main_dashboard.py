@@ -340,6 +340,27 @@ def _try_restart_systemd_service(svc_name: str, cgroup_path: str | None = None) 
     return False
 
 
+def _try_stop_systemd_service(svc_name: str, cgroup_path: str | None = None) -> bool:
+    """Stop *svc_name* via systemctl (``--user`` for user-scope units). True on success.
+
+    Unknown scope tries system first, then user. A successful stop means systemd
+    treats it as a clean unit stop (no crash-respawn of the stopped backend), so
+    callers may safely fall back to signalling the main PID when this returns
+    False (no manage-units privileges, non-systemd host).
+    """
+    scope = _extract_scope_from_cgroup(cgroup_path) if cgroup_path else None
+    system_cmd = ["systemctl", "stop", svc_name]
+    user_cmd = ["systemctl", "--user", "stop", svc_name]
+    candidates = {"user": [user_cmd], "system": [system_cmd]}.get(scope, [system_cmd, user_cmd])
+    for cmd in candidates:
+        try:
+            if _run_probe(cmd, timeout=15).returncode == 0:
+                return True
+        except _SYSTEMCTL_ERRORS:
+            continue
+    return False
+
+
 # launchd plist directories that can supervise a ``hermes dashboard`` / ``hermes serve`` backend on
 # macOS, with the launchctl domain their jobs load into (LaunchAgents: ``gui/<uid>`` or ``user/<uid>``,
 # probed per label like the gateway helpers; LaunchDaemons: ``system``). Both LaunchAgents dirs are

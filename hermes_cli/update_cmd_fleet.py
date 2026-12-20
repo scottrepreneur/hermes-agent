@@ -1720,6 +1720,90 @@ def _force_kill_stuck_gateways(killed_pids) -> None:
             _time.sleep(1.5)
 
 
+def _pre_quiesce_non_gateway_writers(out: "_GatewayRestartOutcome") -> bool:
+    """Stop dashboard/serve writers + verify no process holds the old state.db WAL/SHM
+    inode **before** the gateway restart replaces the sidecars.
+
+    This is the load-bearing atomicity guarantee for the deleted-WAL wedge:
+    if the gateway's new SQLite generation replaces the -wal/-shm sidecars while a
+    dashboard/serve still holds the old inode, that inode becomes deleted and every
+    later write is refused by the guard (see ``refuse_deleted_wal_generation``).
+    The pre-existing flow already restarts gateway first and dashboard/serve second
+    (``_finish_dashboard_update_cleanup``), so the start order is already correct;
+    the only missing guarantee is that dashboard/serve release their inodes before
+    the gateway's new generation lands.
+
+    Returns True on success (safe to proceed with the gateway restart). Returns
+    False when a holder does not clear within the quiesce budget (or a writer could
+    not be stopped): the caller must NOT restart the gateways (that would swap the
+    sidecars into a poisoned path) — it marks the update incomplete instead. On that
+    refusal we first restart the writers this barrier stopped, so a refusal never
+    leaves the dashboard/serve down (the skipped restart also skips the
+    ``_finish_dashboard_update_cleanup`` that would otherwise revive them).
+
+    Fail-safe: if the registry can't be enumerated, or the stop/quiesce phase itself
+    raises, we degrade to the legacy update behavior (proceed) — a barrier that can't
+    see writers provides no extra safety, and the guard still fails closed at open time.
+    """
+    from hermes_cli import writer_quiesce
+    from hermes_constants import get_hermes_home
+
+    try:
+        registry = writer_quiesce.build_writer_registry()
+    except Exception as exc:  # noqa: BLE001 — fail-safe, never block the update
+        logger.debug("writer-quiesce barrier: registry enumeration failed: %s", exc)
+        return True
+
+    non_gw = [w for w in registry if w.kind in ("dashboard", "serve")]
+    if not non_gw:
+        return True
+
+    try:
+        stopped = writer_quiesce.stop_writers(non_gw)
+        stopped_pids = {w.pid for w in stopped}
+        for w in non_gw:
+            out.killed_pids.add(w.pid)
+        db_path = get_hermes_home() / "state.db"
+        holders = writer_quiesce.wait_for_quiesce(db_path, budget_s=30.0)
+    except Exception as exc:  # noqa: BLE001 — fail-safe, never block the update
+        logger.debug("writer-quiesce barrier: stop/quiesce phase raised: %s", exc)
+        return True
+
+    if holders or stopped:
+        pids = sorted({pid for pid, _ in holders} | stopped_pids)
+        # Roll back our own stop before refusing. The caller skips the gateway restart
+        # on False, which also skips _finish_dashboard_update_cleanup — the only thing
+        # that would otherwise bring these back. Without this, a barrier timeout leaves
+        # the dashboard/serve stopped with no restore path (unit-managed backends stay
+        # down for good: the PartOf drop-in propagates stop, never start).
+        try:
+            unrecovered = writer_quiesce.start_writers(
+                [w for w in non_gw if w.pid not in stopped_pids]
+            )
+        except Exception as exc:  # noqa: BLE001 — rollback is best-effort, never mask the refusal
+            logger.debug("writer-quiesce barrier: rollback raised: %s", exc)
+            unrecovered = [w for w in non_gw if w.pid not in stopped_pids]
+        print()
+        print(
+            "  ⚠ state.db quiesce barrier: holder(s) still hold a deleted WAL/SHM after "
+            f"the stop phase (pids {pids}). Refusing to restart the gateways — that would "
+            "swap sidecars into a poisoned path. Stop the named writer(s) and retry "
+            "`hermes update`."
+        )
+        if unrecovered:
+            names = ", ".join(sorted({w.unit or w.kind for w in unrecovered}))
+            print(f"  ⚠ Could not restart after the barrier: {names} — start manually.")
+            out.phase_errors.append(
+                f"state.db quiesce barrier rollback incomplete: {names} did not come back"
+            )
+        out.phase_errors.append(
+            "state.db quiesce barrier failed: holder(s) pids "
+            f"{pids} still hold a deleted WAL/SHM after the stop phase"
+        )
+        return False
+    return True
+
+
 def _recover_after_restart_phase_abort(
     e, _pre_update_plan, out: _GatewayRestartOutcome, *, gateway_mode, restarted_scoped_units
 ) -> None:
@@ -1857,6 +1941,18 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
             out.pre_restart_gateway_pids = None
         out.idle_on_demand_pids = _idle_on_demand_gateways(out.pre_restart_gateway_pids)
         out.idle_on_demand_started = _process_start_times(out.idle_on_demand_pids)
+
+        # Atomicity guarantee for the deleted-WAL wedge: dashboard/serve writers must
+        # release their state.db sidecar inodes BEFORE the gateway's new generation
+        # replaces them. If a holder still holds the old inode, the gateway restart is
+        # SKIPPED entirely (not recovered through) so the sidecars are not swapped into
+        # a poisoned path — the update is marked incomplete instead.
+        if not _pre_quiesce_non_gateway_writers(out):
+            out.incomplete = True
+            if gateway_mode:
+                _write_gateway_update_exit_code(False)
+            out.record_receipt(phase_error="; ".join(out.phase_errors) or None)
+            return out
 
         _restart_systemd_gateway_units(
             out.restarted_services, out.failed_or_stale_units, restarted_scoped_units, _drain_budget,
