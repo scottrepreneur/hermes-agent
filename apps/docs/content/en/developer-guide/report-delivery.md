@@ -24,7 +24,17 @@ refuses registration rather than pretending dataclass RPC interoperability.
 - Owning profile/home, producer (`cron` or `kanban`), stable original event ID.
 - Canonical destination including chat/thread, route identity and logical transport.
 - Redacted text; **only policy-permitted attachment names and MIME types**, at most
-  twenty. No file bytes, unrestricted filesystem paths, adapter or credentials.
+  twenty. Optional `Attachment.id` and `Attachment.size` describe only existing
+  staged attachments in that authorized path intersection; absent values stay `None`.
+- Optional `Summary(name, text)` is a producer-prepared excerpt of one authorized
+  staged `.md`/`.txt` attachment (at most 200,000 characters read, 1,500 excerpt
+  characters plus a truncation marker). Selection prefers review/summary/report/
+  handoff names, then newest. Denied files cannot supply metadata or excerpts.
+  This explicitly permits that bounded excerpt, not arbitrary file bytes or private
+  task DB/file access by a provider. No filesystem paths, adapters or credentials
+  are granted. The producer reads existing board metadata read-only and sanitizes
+  the DTO before admission. Missing optional fields are omitted from journal JSON
+  so old name/MIME-only pending envelopes remain byte-compatible.
 - Diagnostic category and immutable producer attributes: board/task/event sequence/
   actual lifecycle kind, or job/execution/actual result-or-failure category.
 - A separate JSON copy of the selected provider's non-secret per-record options.

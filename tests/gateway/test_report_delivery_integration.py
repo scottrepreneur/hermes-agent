@@ -389,3 +389,28 @@ async def test_known_failed_native_receipt_allows_retry_without_re_admission(
     assert len(env.provider.calls) == 1
     assert lanes(env)[0][:2] == ("accepted", "sent")
     assert env.failures == {}
+
+@pytest.mark.asyncio
+async def test_handoff_metadata_after_recipient_filter(notification_env, monkeypatch):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+    env = notification_env
+    board = 'default'
+    with kbc.connect(board=board) as conn:
+        task_id = kb.create_task(conn, title='Synthetic', assignee='worker')
+        attachment_id = kb.store_attachment_bytes(conn, task_id, 'review.md', b'## Summary\nSafe excerpt\npassword=synthetic-secret', board=board)
+        allowed = kb.list_attachments(conn, task_id)[0].stored_path
+        denied = kb.attachments_root(board=board) / 'private.md'
+        denied.write_text('DENIED EXCERPT')
+        kb.add_attachment(conn, task_id, filename='private.md', stored_path=str(denied), size=14)
+    notice, event = env.make()
+    notice.board_slug, notice.task_id = board, task_id
+    event.payload['artifacts'] = [allowed, str(denied)]
+    monkeypatch.setattr(BasePlatformAdapter, 'filter_local_delivery_paths', staticmethod(lambda paths: [p for p in paths if p == allowed]))
+    assert await notice._send_event(event, 'Result') is True
+    envelope = env.provider.calls[0][0]
+    assert envelope.attachments[0].id == attachment_id
+    assert envelope.summary.name == 'review.md'
+    assert 'Safe excerpt' in envelope.summary.text
+    raw = lanes(env)[0][2]
+    assert 'DENIED EXCERPT' not in raw and 'synthetic-secret' not in raw
+    assert str(denied) not in raw and allowed not in raw
