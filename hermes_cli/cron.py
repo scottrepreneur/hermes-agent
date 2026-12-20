@@ -260,6 +260,8 @@ def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
     mon_state = job.get("monitor_state") or {}
     latest_execution = job.get("latest_execution") or {}
     optional = [
+        ("Report delivery", json.dumps(job["report_delivery"], sort_keys=True)
+         if "report_delivery" in job else ""),
         ("Skills", ", ".join(skills) if skills else ""),
         ("Script", job.get("script")),
         ("Monitor", f"{monitor_source} (agent runs only on output change)" if monitor_source
@@ -837,10 +839,15 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
 
 def _job_api_kwargs(args) -> dict[str, Any]:
     """Collect the create/update kwargs shared by ``cron create`` and ``cron edit``."""
-    return {api_key: getattr(args, attr, None) for api_key, attr in _JOB_ARG_FIELDS}
+    from hermes_cli.report_delivery_settings import UNSET
+    result = {api_key: getattr(args, attr, None) for api_key, attr in _JOB_ARG_FIELDS}
+    if getattr(args, "report_delivery", UNSET) is not UNSET:
+        result["report_delivery"] = args.report_delivery
+    return result
 
 
 _JOB_DETAIL_LINES = (
+    ("report_delivery", "  Report delivery: {}"),
     ("script", "  Script: {}"),
     ("monitor_script", "  Monitor: {} (agent runs only on output change)"),
     ("monitor_url", "  Monitor: {} (agent runs only on output change)"),

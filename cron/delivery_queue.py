@@ -131,6 +131,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
              finished_at TEXT
            )"""
     )
+    add_column_if_missing(conn, "deliveries", "report_retry_after", "report_retry_after REAL NOT NULL DEFAULT 0")
     add_column_if_missing(
         conn, "deliveries", "for_failure",
         "for_failure INTEGER NOT NULL DEFAULT 0",
@@ -234,9 +235,9 @@ def claim_next(*, execution_id: Optional[str] = None) -> Optional[dict]:
         # created_at carries a DST-varying offset: order by instant, not text.
         row = conn.execute(
             "SELECT execution_id FROM deliveries WHERE status='pending' "
-            "AND (? IS NULL OR execution_id=?) "
+            "AND (? IS NULL OR execution_id=?) AND report_retry_after<=? "
             "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
-            (execution_id, execution_id),
+            (execution_id, execution_id, time.time()),
         ).fetchone()
         if row is None:
             return None
@@ -345,11 +346,22 @@ def drain(
             _ACTIVE_DELIVERIES.add(row["execution_id"])
         try:
             try:
+                if (row["job"].get("report_delivery") or {}).get("mode") in ("copy", "replace"):
+                    row["job"]["_report_delivery_replay"] = True
+                    row["job"]["_report_delivery_queue_key"] = row["execution_id"]
                 error = send(
                     row["job"], row["content"], bool(row["for_failure"])
                 )
             except BaseException as exc:
                 error = f"{type(exc).__name__}: {exc}"
+            if row["job"].get("_report_delivery_retry"):
+                # The report journal fences already-sent targets. No ACK or payload pruning.
+                with _transaction() as conn:
+                    conn.execute("UPDATE deliveries SET status='pending', report_retry_after=?, error=? "
+                                 "WHERE execution_id=? AND owner_process_id=? AND status='delivering'",
+                                 (time.time() + 60, "Report admission pending", row["execution_id"], _PROCESS_ID))
+                processed += 1
+                break
             if _finish(row["execution_id"], error=error,
                        suppressed=bool(row["job"].get("_notification_all_targets_suppressed"))):
                 from cron.delivery_outcome import record_delivery_result, settle_quietly

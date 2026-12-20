@@ -1806,6 +1806,7 @@ def create_job(
     grace_minutes: Optional[int] = None,
     jitter_seconds: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    report_delivery: Optional[dict[str, Any]] = None,
     _paused_draft: Optional[dict[str, str]] = None,
     approve: Optional[Callable[[dict[str, Any]], None]] = None,
     owner_plugin: Optional[str] = None,
@@ -1825,6 +1826,9 @@ def create_job(
     (None/0 = on time; one-shots and manual runs are exact). wrap_response: None inherits
     cron.wrap_response, a bool overrides it. approve(job): sees the finished, validated record outside
     the store lock; it may move next_run_at, raising saves nothing."""
+    if report_delivery is not None:
+        from hermes_cli.report_delivery_settings import validate_report_delivery
+        report_delivery = validate_report_delivery(report_delivery)
     validate_pause_options(paused, paused_reason)
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
     # 0/negative repeat -> None (forever); string forms coerce via the chokepoint shared with update
@@ -1907,7 +1911,8 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("jitter_seconds", f["jitter_seconds"]), ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
-        ("paused_draft", _paused_draft), ("owner_plugin", owner_plugin),
+        ("paused_draft", _paused_draft), ("report_delivery", report_delivery),
+        ("owner_plugin", owner_plugin),
     ):
         if value is not None:
             job[key] = value
@@ -2149,6 +2154,12 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
 def update_job(job_id: str, updates: dict[str, Any], *,
                shown_next_run: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Update a job by ID, refreshing derived schedule fields when needed (``merge_job_update``)."""
+    # Validate before touching any candidate record or the caller's update dict.
+    updates = dict(updates)
+    if "report_delivery" in updates:
+        from hermes_cli.report_delivery_settings import validate_report_delivery
+        updates["report_delivery"] = validate_report_delivery(updates["report_delivery"])
+
     def apply(jobs, i, job):
         jobs[i] = updated = merge_job_update(job, updates, shown_next_run=shown_next_run)
         save_jobs(jobs)

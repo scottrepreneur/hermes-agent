@@ -1309,6 +1309,9 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     def register_skill_catalog(self, provider):
         return register_scoped_provider(self, "register_skill_catalog", provider)
 
+    def register_report_delivery_provider(self, provider):
+        return register_scoped_provider(self, "register_report_delivery_provider", provider)
+
     @scoped_provider_registrar
     def register_login_backend(self, provider):
         return register_scoped_provider(self, "register_login_backend", provider)

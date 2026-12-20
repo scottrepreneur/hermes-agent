@@ -21,6 +21,10 @@ from gateway.inbound_reply_context import record_cron_delivery, recording_cron_d
 from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
+from cron.report_delivery import (
+    _report_delivery_ticket, _report_special_target_preflight, _should_wrap_cron_response,
+    _cron_delivery_notify_enabled, _record_delivery_verification, _retain_report_retry,
+)
 
 
 # Log-record parity with the origin module.
@@ -1111,40 +1115,6 @@ def _is_channel_dm_topic(runtime_adapter: Any, chat_id: Any, loop: Any, job_id: 
     return is_channel
 
 
-def _cron_delivery_notify_enabled(cfg: Optional[dict]) -> bool:
-    """Resolve ``cron.delivery.notify`` (default True). Only an explicit ``False`` disables; a
-    missing/malformed section keeps the default so a typo cannot silently mute briefs."""
-    try:
-        cron_cfg = (cfg or {}).get("cron")
-        delivery_cfg = cron_cfg.get("delivery") if isinstance(cron_cfg, dict) else None
-        return not isinstance(delivery_cfg, dict) or delivery_cfg.get("notify", True) is not False
-    except Exception:
-        return True
-
-
-def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
-    """Persist targets acked without evidence, queued Bot Chat receipts and which execution
-    failed to reach any target, so a later manual run cannot inherit that result. Never raises."""
-    new_value = list(unverified_targets) or None
-    queued = {target: receipt for target, receipt in
-              job.get("_bot_chat_delivery_receipts", {}).items()
-              if receipt["status"] in ("queued", "claimed")} or None
-    reached_none = job.pop("_delivery_reached_none", None) or None
-    values = {key: value for key, value in {
-        "last_delivery_unverified": new_value, "last_delivery_queued": queued,
-        "last_delivery_reached_none": reached_none,
-        "last_delivery_reached_none_execution_id": job.get("execution_id") if reached_none else None,
-    }.items() if (job.get(key) or None) != value}
-    if not values:
-        return
-    job.update(values)
-    try:
-        from cron.jobs import update_job
-        update_job(job["id"], values)
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.debug("Job '%s': could not record delivery verification: %s", job.get("id"), exc)
-
-
 @dataclass
 class _TargetDelivery:
     """Per-target delivery state shared by the live-adapter and standalone lanes."""
@@ -1178,6 +1148,7 @@ class _TargetDelivery:
     # Telegram's "Not connected" is retryable while the bot client rebuilds, permanent when the fatal
     # is not — so the queue gate keys on this flag, not on widening a string set.
     live_retryable: Optional[bool] = None
+    deferred_report_thread: bool = False
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
     run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
     shared_routes: bool = False
@@ -1751,6 +1722,7 @@ def _prepare_target_delivery(
     # successful send. DM-only platforms return None → mirror the origin DM. in_channel SKIPS
     # this: it posts flat and _seed_cron_channel_session CREATES the session.
     opened_thread_id: Optional[str] = None
+    deferred_report_thread = False
     if (
         mirror_this_target
         and not in_channel_surface
@@ -1762,10 +1734,13 @@ def _prepare_target_delivery(
         and (not thread_id or (
             origin_target and _origin_thread_is(job, thread_id) and _fresh_thread_overrides_origin_topic(pconfig)))
     ):
-        opened_thread_id = _open_continuable_cron_thread(
-            job, runtime_adapter, chat_id, loop) or None
-        if opened_thread_id:
-            thread_id = opened_thread_id
+        if (job.get("report_delivery") or {}).get("mode") in ("copy", "replace"):
+            deferred_report_thread = True
+        else:
+            opened_thread_id = _open_continuable_cron_thread(
+                job, runtime_adapter, chat_id, loop) or None
+            if opened_thread_id:
+                thread_id = opened_thread_id
     return _TargetDelivery(
         job=job, platform=platform, platform_name=platform_name, chat_id=chat_id,
         thread_id=thread_id, transport=transport, pconfig=pconfig, runtime_adapter=runtime_adapter,
@@ -1774,7 +1749,8 @@ def _prepare_target_delivery(
         origin=origin, origin_target=origin_target, origin_user_id=origin_user_id,
         is_dm_target=is_dm_target, mirror_text=mirror_text, mirror_this_target=mirror_this_target,
         in_channel_surface=in_channel_surface, inchannel_continuable=inchannel_continuable,
-        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready)
+        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready,
+        deferred_report_thread=deferred_report_thread)
 
 
 def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
@@ -1800,19 +1776,6 @@ def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) ->
     return msg
 
 
-def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
-    """Whether to wrap delivered output in the cron header/footer. A bool per-job
-    ``wrap_response`` overrides the global ``cron.wrap_response`` (read from the active
-    profile); an unreadable or malformed config falls back to the default (wrap)."""
-    if isinstance(job.get("wrap_response"), bool):
-        return job["wrap_response"]
-    cron_cfg = user_cfg.get("cron") if isinstance(user_cfg, dict) else None
-    if not isinstance(cron_cfg, dict):
-        return True
-    # Truthiness, as the inline check this replaces used; YAML yields real bools here.
-    return bool(cron_cfg.get("wrap_response", True))
-
-
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
@@ -1820,6 +1783,7 @@ def _deliver_result(
     running) the live adapter is tried first (E2EE rooms can't use the standalone HTTP path), then
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
+    job.pop("_report_delivery_retry", None)
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     skipped: list = []
@@ -1921,8 +1885,7 @@ def _deliver_result(
     for error in skipped:
         logger.warning("Job '%s': %s", job["id"], error)
     delivery_errors = list(skipped)
-    reached = 0  # targets that received the text (bot chat / room / local count when error-free)
-    suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
+    reached = suppressed_targets = 0  # custody/native success vs policy suppression
     for target in targets:
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.
@@ -1930,6 +1893,35 @@ def _deliver_result(
         if (for_failure and target["platform"] != BOT_CHAT_PLATFORM
                 and not warning_notifications_enabled(target["platform"], user_cfg)):
             suppressed_targets += 1
+            continue
+        from agent import report_delivery as reports
+        if ((job.get("report_delivery") or {}).get("mode") in ("copy", "replace")
+                and target["platform"] in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, _inbox.INBOX_PLATFORM, "local")):
+            try:
+                disposition = _report_special_target_preflight(target, for_failure)
+            except Exception:
+                disposition = "refused"
+            if disposition == "suppressed":
+                suppressed_targets += 1
+                continue
+            if disposition != "allowed":
+                job["_report_delivery_retry"] = True
+                delivery_errors.append("Report target not authorized/resolved; original output retained")
+                continue
+        t = None
+        if target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, _inbox.INBOX_PLATFORM, "local"):
+            t = _prepare_target_delivery(
+                job, target, adapters=adapters, loop=loop, config=config,
+                notify_delivery=notify_delivery,
+                mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
+            if t is None:
+                continue
+            target = {**target, "platform": t.platform_name, "chat_id": t.chat_id, "thread_id": t.thread_id,
+                      "transport": "relay" if t.is_relay else "native"}
+        ticket = _report_delivery_ticket(job, target, cleaned_delivery_content, media_files,
+                                         for_failure, delivery_errors, unverified_targets)
+        if ticket.action != "native":
+            reached += ticket.action == "accepted"
             continue
         # Bot Chat owns admission; never concurrently resume a live owner's transcript.
         if target["platform"] == BOT_CHAT_PLATFORM:
@@ -1945,12 +1937,16 @@ def _deliver_result(
                     unverified_targets.append(bot_chat_error)
             # A queued, claimed or ambiguous send may still arrive; anything else reached nobody.
             reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
+            if not bot_chat_error:
+                reports.finish_native(ticket)
             continue
         if target["platform"] in (ROOM_PLATFORM, _inbox.INBOX_PLATFORM):  # local stores, no adapter
             store_error = (deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
                            if target["platform"] == ROOM_PLATFORM else _inbox.file_run(job, mirror_text))
             delivery_errors.extend([store_error] if store_error else [])
             reached += not store_error
+            if not store_error:
+                reports.finish_native(ticket)
             continue
         if target["platform"] == "local":
             from gateway.session_cron import deliver_to_local_chat
@@ -1959,21 +1955,24 @@ def _deliver_result(
                                                 cleaned_delivery_content, diagnostic=for_failure)
             delivery_errors.extend([local_error] if local_error else [])
             reached += not local_error
+            if not local_error:
+                reports.finish_native(ticket)
             continue
 
-        t = _prepare_target_delivery(
-            job, target, adapters=adapters, loop=loop, config=config,
-            notify_delivery=notify_delivery,
-            mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
-        if t is None:
-            continue
+        assert t is not None
+        if t.deferred_report_thread:
+            t.opened_thread_id = _open_continuable_cron_thread(job, t.runtime_adapter, t.chat_id, loop) or None
+            if t.opened_thread_id:
+                t.thread_id = t.opened_thread_id
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
             t, cleaned_delivery_content, media_files, target_errors=target_errors,
             delivery_errors=delivery_errors, unverified_targets=unverified_targets)
-        reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+        native_reached = bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+        reached += native_reached
+        reports.finish_native(ticket, failed=not native_reached)
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
@@ -1982,6 +1981,7 @@ def _deliver_result(
     else:
         delivery_errors.extend(policy_drop_errors)
     job["_delivery_reached_none"] = bool(delivery_errors) and not reached
+    _retain_report_retry(job, content, for_failure, delivery_errors, unverified_targets)
     _record_delivery_verification(job, unverified_targets)
     return "; ".join(delivery_errors) if delivery_errors else None
 
