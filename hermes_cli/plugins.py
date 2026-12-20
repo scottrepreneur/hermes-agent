@@ -26,6 +26,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Union
 
+from gateway.bridged_env import YAML_ENV_LOCK
 from hermes_constants import (
     PROFILE_ID_RE, get_hermes_home, get_process_hermes_home, hermes_home_key, named_profile_is_deleted,
 )
@@ -494,7 +495,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # deadline worker that cannot re-acquire the sweep's RLock; the flag is already set for the
             # whole sweep, so return where the locked re-entry used to. Every other caller still waits.
             return
-        with self._discovery_lock, _plugin_home_scope(self.owner_home):
+        # YAML_ENV_LOCK before _discovery_lock: load_gateway_config takes them in that order, and the
+        # post-discovery secret refresh needs YAML_ENV_LOCK (follow_bridged_env) — inverted, they deadlock.
+        with YAML_ENV_LOCK, self._discovery_lock, _plugin_home_scope(self.owner_home):
             if self._discovered and not force:
                 return
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
