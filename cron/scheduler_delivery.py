@@ -22,8 +22,8 @@ from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
 from cron.report_delivery import (
-    _report_delivery_ticket, _report_special_target_preflight, _should_wrap_cron_response, _report_occurrence, _unresolved_delivery_outcome,
-    _cron_delivery_notify_enabled, _record_delivery_verification, _retain_report_retry, _deliver_native_report,
+    _report_delivery_ticket, _report_special_target_preflight, _report_occurrence,
+    _retain_report_retry, _deliver_native_report,
 )
 
 
@@ -1115,6 +1115,58 @@ def _is_channel_dm_topic(runtime_adapter: Any, chat_id: Any, loop: Any, job_id: 
     return is_channel
 
 
+def _cron_delivery_notify_enabled(cfg: Optional[dict]) -> bool:
+    """Resolve ``cron.delivery.notify`` (default True). Only an explicit ``False`` disables; a
+    missing/malformed section keeps the default so a typo cannot silently mute briefs."""
+    try:
+        cron_cfg = (cfg or {}).get("cron")
+        delivery_cfg = cron_cfg.get("delivery") if isinstance(cron_cfg, dict) else None
+        return (
+            not isinstance(delivery_cfg, dict)
+            or delivery_cfg.get("notify", True) is not False
+        )
+    except Exception:
+        return True
+
+
+def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
+    """Persist targets acked without evidence, queued Bot Chat receipts and which execution
+    failed to reach any target, so a later manual run cannot inherit that result. Never raises."""
+    new_value = list(unverified_targets) or None
+    queued = {
+        target: receipt
+        for target, receipt in job.get("_bot_chat_delivery_receipts", {}).items()
+        if receipt["status"] in ("queued", "claimed")
+    } or None
+    if job.get("_report_delivery_retry") and job.get("_report_delivery_queue_key"):
+        key = job["_report_delivery_queue_key"]
+        queued = {**(queued or {}), key: {"status": "queued", "delivery_id": key}}
+    reached_none = job.pop("_delivery_reached_none", None) or None
+    values = {
+        key: value
+        for key, value in {
+            "last_delivery_unverified": new_value,
+            "last_delivery_queued": queued,
+            "last_delivery_reached_none": reached_none,
+            "last_delivery_reached_none_execution_id": job.get("execution_id")
+            if reached_none
+            else None,
+        }.items()
+        if (job.get(key) or None) != value
+    }
+    if not values:
+        return
+    job.update(values)
+    try:
+        from cron.jobs import update_job
+
+        update_job(job["id"], values)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug(
+            "Job '%s': could not record delivery verification: %s", job.get("id"), exc
+        )
+
+
 @dataclass
 class _TargetDelivery:
     """Per-target delivery state shared by the live-adapter and standalone lanes."""
@@ -1768,6 +1820,44 @@ def _prepare_target_delivery(
         in_channel_surface=in_channel_surface, inchannel_continuable=inchannel_continuable,
         opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready,
         deferred_report_thread=deferred_report_thread)
+
+
+def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
+    """``_deliver_result`` outcome when no target resolved: None (not a failure) for ``local`` and
+    origin-less ``origin`` (CLI jobs never capture an origin — a spurious error every run), else
+    an error string carrying ``skipped`` (destinations whose platform plugin is not loaded)."""
+    from cron.scheduler_delivery import _normalize_deliver_value, _delivery_lane_value
+
+    deliver_value = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
+    if deliver_value == "local":
+        return None
+    if deliver_value == "origin" and not skipped:
+        logger.info(
+            # deliver=origin with no resolvable origin and no configured home channels: treat as local
+            # rather than reporting an error. CLI-created jobs never capture a {platform, chat_id} origin,
+            # so failing here would make every CLI `deliver=origin` (or auto-detect) job emit a spurious "no
+            # delivery target resolved" error on every run (#43014). The output is still persisted in
+            # last_output for `cron list`/resume.
+            "Job '%s': deliver=origin but no origin or home channels — "
+            "skipping delivery (output saved in last_output)",
+            job.get("name", job.get("id", "?")))
+        return None
+    msg = "; ".join([f"no delivery target resolved for deliver={deliver_value}", *skipped])
+    logger.warning("Job '%s': %s", job["id"], msg)
+    return msg
+
+
+def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
+    """Whether to wrap delivered output in the cron header/footer. A bool per-job
+    ``wrap_response`` overrides the global ``cron.wrap_response`` (read from the active
+    profile); an unreadable or malformed config falls back to the default (wrap)."""
+    if isinstance(job.get("wrap_response"), bool):
+        return job["wrap_response"]
+    cron_cfg = user_cfg.get("cron") if isinstance(user_cfg, dict) else None
+    if not isinstance(cron_cfg, dict):
+        return True
+    # Truthiness, as the inline check this replaces used; YAML yields real bools here.
+    return bool(cron_cfg.get("wrap_response", True))
 
 
 def _exclusive_build_result(job, content, source, for_failure):
