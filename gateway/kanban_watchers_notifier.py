@@ -708,15 +708,6 @@ class _KanbanNotification:
         ticket = reports.Ticket("native")
         async def send_ping():
             nonlocal _send_res, skip_native, ticket
-            from build_wallabag_ingress import kanban as _enqueue_build_kanban, AdmissionError
-            try:
-                _build_id = await asyncio.to_thread(
-                    _enqueue_build_kanban, sub, self.board_slug, self.task_id, ev.id, ev.kind, msg)
-            except (OSError, ValueError, AdmissionError) as exc:
-                raise AdmissionError("Build outbox admission failed; retaining subscription") from exc
-            if _build_id:
-                skip_native = True
-                return
             settings = report_settings
             if settings and settings.get("mode") != "default":
                 from gateway.kanban_watchers import allowed_kanban_artifact_paths
