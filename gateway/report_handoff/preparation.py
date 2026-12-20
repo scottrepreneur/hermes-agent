@@ -7,6 +7,7 @@ Providers never receive paths, DB handles, or permission to read file contents.
 import re
 import sqlite3
 from contextlib import closing
+from heapq import nlargest
 from pathlib import Path
 
 from agent.report_delivery import Summary
@@ -32,12 +33,15 @@ def prepare_handoff(paths, rows, root):
     allowed = {Path(p).resolve(): str(p) for p in paths[:20]}
     files = []
     details = {}
-    for row in rows[:20]:
+    # list_attachments is oldest-first. Historical rows must not consume the
+    # output budget before the authorized intersection is known. Metadata scanning
+    # performs no content reads; retain at most 20 newest eligible rows.
+    eligible = (row for row in rows
+                if Path(row.stored_path).resolve() in allowed
+                and Path(row.stored_path).resolve().is_relative_to(root)
+                and type(row.id) is int and row.id > 0 and row.size >= 0)
+    for row in nlargest(20, eligible, key=lambda row: (row.created_at, row.id)):
         path = Path(row.stored_path).resolve()
-        if path not in allowed or not path.is_relative_to(root):
-            continue
-        if type(row.id) is not int or row.id < 1 or row.size < 0:
-            continue
         details[allowed[path]] = {"id": row.id, "size": row.size}
         files.append((row, path))
     candidates = [
