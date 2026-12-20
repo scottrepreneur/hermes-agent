@@ -134,6 +134,36 @@ def _validation_error(message: str, *, path: str, constraint: str, parameters: A
         hint="Retry tool_call with 'arguments' matching the parameters schema above.")
 
 
+def wrap_sole_arguments_param(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Re-wrap args for a deferred tool that REQUIRES a parameter named ``arguments``.
+
+    The bridge envelope is ``{name, arguments}``, so a tool with its own required
+    ``arguments`` parameter (Gramps MCP tools: ``arguments`` + an optional ``handler``)
+    needs ``arguments: {arguments: {...}}``. Models send the single level, the envelope
+    strips it, and the call is rejected as missing ``arguments``. When the schema requires
+    ``arguments`` and the caller did not supply it, move every key that is not another
+    declared top-level property into ``arguments``. Fails open (returns args as-is).
+    """
+    try:
+        if not isinstance(args, dict) or "arguments" in args:
+            return args
+        from tools.registry import registry as _registry
+        served = _registry.get_definitions({name}, quiet=True)
+        schema = served[0] if served else _registry.get_schema(name)
+        fn = schema.get("function") if isinstance(schema, dict) and schema.get("type") == "function" else schema
+        params = fn.get("parameters") if isinstance(fn, dict) else None
+        props = params.get("properties") if isinstance(params, dict) else None
+        required = params.get("required") if isinstance(params, dict) else None
+        if isinstance(props, dict) and "arguments" in props and isinstance(required, list) \
+                and "arguments" in required:
+            top = {k: v for k, v in args.items() if k in props}
+            inner = {k: v for k, v in args.items() if k not in props}
+            return {**top, "arguments": inner}
+    except Exception:  # pragma: no cover — never block dispatch on this helper
+        logger.debug("wrap_sole_arguments_param failed for %s", name, exc_info=True)
+    return args
+
+
 def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str]:
     """Validate ``tool_call`` arguments against the deferred tool's schema. Models invoke
     deferred tools "blind" (schema unseen) and omit required args; without this, the opaque
@@ -969,7 +999,7 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
         return None, {}, unavailable
     if not is_deferrable_tool_name(name, load_config_readonly().effective_defer_tools):
         return None, {}, not_deferrable_error(name, session_tool_names)
-    return name, raw_args, None
+    return name, wrap_sole_arguments_param(name, raw_args), None
 
 
 __all__ = [
