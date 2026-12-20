@@ -484,13 +484,27 @@ def _pre_quiesce_non_gateway_writers(out) -> bool:
     if not non_gw:
         return True
 
+    def retain(writer):
+        out.stopped_writers.append(writer)
+        out.unrecovered_writers.append(writer)
+        out.record_receipt()
+
     try:
-        failed = writer_quiesce.stop_writers(non_gw)  # returns failures, NOT successful stops
+        failed = []
+        for writer in non_gw:
+            try:
+                resisted = writer_quiesce.stop_writers([writer])
+            except BaseException:
+                # A stop may take effect before its acknowledgement is interrupted.
+                # Preserve that obligation too, but never respawn a still-live owner.
+                if not writer_quiesce._pid_alive_matches(writer.pid, writer.create_time):
+                    retain(writer)
+                raise
+            if resisted:
+                failed.extend(resisted)
+            else:
+                retain(writer)  # durable before attempting the next writer
         failed_pids = {w.pid for w in failed}
-        stopped = [w for w in non_gw if w.pid not in failed_pids]
-        out.stopped_writers.extend(stopped)
-        out.unrecovered_writers.extend(stopped)
-        out.record_receipt()  # retain custody before any later operation can abort
         holders = writer_quiesce.wait_for_quiesce(get_hermes_home() / "state.db", budget_s=30.0)
     except Exception as exc:
         # Once stopping began, an unverified probe must not authorize a gateway restart.

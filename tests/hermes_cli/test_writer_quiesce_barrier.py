@@ -492,7 +492,7 @@ def test_pre_quiesce_stops_non_gateway_writers_and_proceeds_when_clean(monkeypat
     out = _make_outcome()
     assert fleet._pre_quiesce_non_gateway_writers(out) is True
     # Only the non-gateway writers were handed to the stop phase.
-    assert stopped_order == [[202, 303]]
+    assert stopped_order == [[202], [303]]
     assert out.killed_pids == set()
     assert [w.pid for w in out.stopped_writers] == [202, 303]
     assert out.phase_errors == []

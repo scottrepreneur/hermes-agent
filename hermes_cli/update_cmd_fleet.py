@@ -1843,7 +1843,7 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
     # handler fail closed on an empty survivor probe rather than reporting a clean update (#78574).
     # Keep scoped restart bookkeeping readable after a phase abort.
     restarted_scoped_units: set = set()
-    quiesce_passed = False
+
 
     try:
         # Every gateway helper the phase needs is imported up front so a broken gateway
@@ -1881,7 +1881,7 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
                 _write_gateway_update_exit_code(False)
             out.record_receipt(phase_error="; ".join(out.phase_errors) or None)
             return out
-        quiesce_passed = True
+
 
         _restart_systemd_gateway_units(
             out.restarted_services, out.failed_or_stale_units, restarted_scoped_units, _drain_budget,
@@ -1915,7 +1915,7 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
             e, _pre_update_plan, out, gateway_mode=gateway_mode, restarted_scoped_units=restarted_scoped_units
         )
     finally:
-        if quiesce_passed:
+        if out.unrecovered_writers:
             _restore_quiesced_writers(out, restarted_scoped_units)
 
     out.restarted_scoped_units = set(restarted_scoped_units)
