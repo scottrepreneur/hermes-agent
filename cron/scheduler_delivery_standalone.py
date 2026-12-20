@@ -30,6 +30,28 @@ logger = logging.getLogger("cron.scheduler")
 _PRE_SEND_LIVE_REJECTIONS = frozenset({"Not connected"})
 
 
+def _attachment_loss_warning(warning: str) -> bool:
+    """Recognize legacy sender loss diagnostics, not informational file-fallback notices."""
+    warning = str(warning).lower()
+    return (warning.startswith("failed to send media ")
+            or warning.startswith("media attachments were omitted")
+            or ("attachment" in warning and "not delivered" in warning))
+
+
+def _standalone_report_state(result: dict) -> str:
+    """A text receipt cannot discharge whole-report custody after media loss/ack loss."""
+    from gateway.platforms._shared import delivery_state
+    if (result.get("delivery_unconfirmed") or result.get("media_delivered") is False
+            or any(_attachment_loss_warning(w) for w in result.get("warnings") or ())):
+        return "uncertain"
+    if result.get("error"):
+        return delivery_state(result)
+    if result.get("delivery") in ("partial", "uncertain", "none"):
+        return result["delivery"]
+    return ("delivered" if result.get("success") is True
+            and result.get("delivered") is not False else "uncertain")
+
+
 @mask_session_context()
 def _standalone_send(
     t: _TargetDelivery, content: str, media_files: list) -> tuple[Any, Optional[str]]:
