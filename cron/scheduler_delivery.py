@@ -1918,6 +1918,19 @@ def _deliver_result(
                 and not warning_notifications_enabled(target["platform"], user_cfg)):
             suppressed_targets += 1
             continue
+        # Build: only the allowlisted resolved Signal target, after warning and media policies.
+        from build_wallabag_ingress import CRON, OPS, Conflict as _BuildConflict, cron as _enqueue_build_cron
+        try:
+            # Exclusive IDs are authorized only by the profile-bound early gate.
+            build_id = False if CRON.get(job.get('id')) in OPS else _enqueue_build_cron(
+                job, target, cleaned_delivery_content, for_failure)
+        except (OSError, ValueError, _BuildConflict) as exc:
+            delivery_errors.append(f"Build outbox admission failed ({type(exc).__name__}); see retained cron output")
+            continue
+        if build_id:
+            reached += 1
+            unverified_targets.append(f"Build outbox queued: {build_id} (Wallabag receipt pending)")
+            continue
         from agent import report_delivery as reports
         if ((job.get("report_delivery") or {}).get("mode") in ("copy", "replace")
                 and target["platform"] in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, _inbox.INBOX_PLATFORM, "local")):
