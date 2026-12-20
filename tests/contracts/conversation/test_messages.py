@@ -220,6 +220,26 @@ def test_read_resume_conversations_equal_the_separate_reads(backend, scope_a):
     assert (empty.model, empty.display) == ((), ())
 
 
+def test_parallel_tool_results_reopen_without_wire_spacers(backend, scope_a):
+    calls = tuple({"id": call_id, "type": "function", "function": {"name": "example", "arguments": "{}"}}
+                  for call_id in ("call_a", "call_b"))
+    ids = (Script().session(SESSION)
+           .msg(SESSION, "user", "run both", 1)
+           .msg(SESSION, "assistant", None, 2, tool_calls=calls)
+           .msg(SESSION, "tool", "first", 3, tool_call_id="call_a", tool_name="example")
+           .msg(SESSION, "tool", "second", 4, tool_call_id="call_b", tool_name="example")
+           .msg(SESSION, "assistant", "done", 5)
+           .apply(backend, scope_a))
+    repo = backend.open(scope_a).messages
+    resume = repo.read_resume_conversations(SESSION)
+    repaired = repo.read_conversation(SESSION, ConversationRequest(repair_alternation=True, include_row_ids=True))
+    for projection in (resume.model, resume.display, repaired):
+        assert [m.row_id for m in projection] == ids
+        assert [(m.tool_call_id, m.content) for m in projection if m.role == "tool"] == [
+            ("call_a", "first"), ("call_b", "second"),
+        ]
+
+
 def test_assert_resume_safe_scopes_bounds_and_refusals(backend, scope_a):
     """CONTRACT: default scope = lineage active+compaction-archived (rewound excluded); tip_only = tip's active rows; count bounded at limit+1; 0 disables; negative refuses; unknown counts 0."""
     script = lineage_script().msg(CHILD, "user", "rewound", 30).rewind(CHILD, 7)

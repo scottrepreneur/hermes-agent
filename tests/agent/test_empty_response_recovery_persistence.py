@@ -296,3 +296,35 @@ def test_same_words_in_a_second_response_are_not_a_reused_response(real_loop):
 
     assert result["final_response"] == "Done."
     assert result["response_reused"] is False
+
+
+def test_flush_skips_parallel_tool_bridge_spacer(store):
+    """The parallel-tool alternation bridge is in-memory only. Persisting it
+    leaves a synthetic assistant row that every later replay heals into the
+    "[response interrupted]" wire marker — which local models echo verbatim as
+    their reply (repro: cron_synthetic_fixture, where the bridge row
+    and the echoed marker both landed in the session DB)."""
+    agent = _agent_with_store(store)
+    messages = [
+        {"role": "user", "content": "run both"},
+        {"role": "assistant", "content": "",
+         "tool_calls": [
+             {"id": "tc_A", "type": "function",
+              "function": {"name": "x", "arguments": "{}"}},
+             {"id": "tc_B", "type": "function",
+              "function": {"name": "x", "arguments": "{}"}},
+         ]},
+        {"role": "tool", "tool_call_id": "tc_A", "content": "A"},
+        {"role": "assistant", "content": ".", "_merge_consecutive_tools_bridge": True},
+        {"role": "tool", "tool_call_id": "tc_B", "content": "B"},
+        {"role": "assistant", "content": "All done."},
+    ]
+
+    agent._flush_messages_to_session_db(messages, conversation_history=[])
+
+    persisted = transcript_rows(store, agent.session_id)
+    assert [r["role"] for r in persisted] == [
+        "user", "assistant", "tool", "tool", "assistant",
+    ]
+    assert all(r["content"] != "." for r in persisted)
+    assert persisted[-1]["content"] == "All done."
