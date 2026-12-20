@@ -28,6 +28,14 @@ from hermes_constants import hermes_home_key
 class Attachment:
     name: str
     media_type: str
+    id: int | None = None
+    size: int | None = None
+
+
+@dataclass(frozen=True)
+class Summary:
+    name: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -41,6 +49,7 @@ class ReportEnvelope:
     attachments: tuple[Attachment, ...]
     diagnostic: bool
     attributes: tuple[tuple[str, str], ...] = ()
+    summary: Summary | None = None
 
 
 @dataclass(frozen=True)
@@ -165,11 +174,25 @@ def _bounded(provider, envelope, options):
     return answer
 
 
+def _payload(envelope):
+    # Omit absent additions: old pending lane bytes remain replay-compatible.
+    data = asdict(envelope)
+    if data["summary"] is None:
+        del data["summary"]
+    for item in data["attachments"]:
+        for key in ("id", "size"):
+            if item[key] is None:
+                del item[key]
+    return json.dumps(data, sort_keys=True, allow_nan=False)
+
+
 def _envelope(payload):
     data = json.loads(payload)
     data["target"] = tuple(tuple(pair) for pair in data["target"])
     data["attributes"] = tuple(tuple(pair) for pair in data.get("attributes", ()))
     data["attachments"] = tuple(Attachment(**item) for item in data["attachments"])
+    if data.get("summary") is not None:
+        data["summary"] = Summary(**data["summary"])
     return ReportEnvelope(**data)
 
 
@@ -202,7 +225,7 @@ def prepare(settings, envelope: ReportEnvelope) -> Ticket:
         # Callers must bind this profile; do not grant a provider arbitrary homes.
         if home != hermes_home_key():
             return Ticket("retry")
-        payload = json.dumps(asdict(envelope), sort_keys=True, allow_nan=False)
+        payload = _payload(envelope)
         if len(payload.encode()) > 2 * 1024 * 1024:
             return Ticket("retry")
         identity = [home, envelope.producer, envelope.event_id, envelope.target]
@@ -302,7 +325,8 @@ def drain_pending(*, home=None, limit=20):
 
 
 def make_envelope(
-    producer, event_id, target, text, paths=(), *, diagnostic=False, attributes=None
+    producer, event_id, target, text, paths=(), *, diagnostic=False, attributes=None,
+    attachment_details=None, summary=None
 ):
     """Build the public DTO only after callers have authorized targets and paths."""
     import mimetypes
@@ -312,6 +336,7 @@ def make_envelope(
         Attachment(
             redact_sensitive_text(Path(path).name, force=True),
             mimetypes.guess_type(str(path))[0] or "application/octet-stream",
+            **(attachment_details or {}).get(str(path), {}),
         )
         for path in paths[:20]
     )
@@ -325,4 +350,8 @@ def make_envelope(
         attachments,
         diagnostic,
         tuple(sorted((str(k), str(v)) for k, v in (attributes or {}).items())),
+        Summary(
+            redact_sensitive_text(summary.name, force=True, redact_url_credentials=True),
+            redact_sensitive_text(summary.text[:1512], force=True, redact_url_credentials=True),
+        ) if summary is not None and summary.name in {a.name for a in attachments} else None,
     )
