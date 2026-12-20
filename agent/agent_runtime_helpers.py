@@ -41,7 +41,10 @@ from agent.retry_utils import reset_delay_from_message, reset_envelope, retry_er
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, live_pool_entry
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
-from session_rules.turns import _msg_has_payload, repair_message_sequence
+from session_rules.turns import (
+    _is_tools_bridge, _merge_consecutive_assistants, _merge_consecutive_users, _msg_has_payload,
+    repair_message_sequence as _repair_replay_sequence,
+)
 logger = logging.getLogger(__name__)
 
 _TOOL_CALL_TAG_NAMES = ("tool_call", "tool_calls", "tool_result", "function_call", "function_calls", "toolcall")
@@ -377,6 +380,11 @@ def note_turn_persisted(agent):
             with _INFLIGHT_TURNS_LOCK:
                 _INFLIGHT_TURNS_BY_SESSION.pop(session_id, None)
     agent._inflight_turn_session_id = None
+
+
+def repair_message_sequence(agent, messages: list[dict]) -> int:
+    """Repair live agent history, including the provider-only parallel-tool spacers."""
+    return _repair_replay_sequence(agent, messages, insert_tool_bridges=True)
 
 
 def repair_message_sequence_with_cursor(agent, messages: list[dict]) -> int:
@@ -2116,6 +2124,19 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     return None
 
 
+# A final reply consisting solely of punctuation/dashes is not an answer. The parallel-tool
+# bridge carries "." on the wire (echo-safe vs the interrupt placeholder); models that imitate it
+# (Qwen3.8, session 20260917_032526_da0dd3) hand back a bare "." as their ENTIRE reply,
+# which passes the non-empty final gate and gets delivered. Punctuation-only text is
+# classified as empty so the empty-response ladder decides the turn.
+_PUNCTUATION_ONLY_RE = re.compile(r"^[\s\.\-–—_*·•…]+$")
+
+
+def is_punctuation_only_reply(text: Any) -> bool:
+    """True for a reply whose visible payload is just punctuation/whitespace (see regex)."""
+    return isinstance(text, str) and bool(_PUNCTUATION_ONLY_RE.fullmatch(text)) and len(text) <= 8
+
+
 # Escalate repeated heals once per session window, then stay quiet: repeated heals of the same poisoned
 # transcript used to WARNING on every send (#96870). Built-in default threshold; config.yaml's
 # ``agent.sanitizer_heal_escalation_threshold`` tunes it (<= 0 disables escalation; WARNINGs still fire per window).
@@ -2434,6 +2455,11 @@ def _pair_tool_calls_positionally(messages: list[dict[str, Any]]) -> list[dict[s
     for msg in messages:
         role = msg.get("role")
         if role == "assistant":
+            if _is_tools_bridge(msg):
+                # Structural spacer between parallel results does NOT close the run; treating it as a
+                # real turn stubs live calls, drops their results and strands bridges on the wire tail.
+                paired.append(msg)
+                continue
             # A new assistant turn closes the previous tool-result run: anything still pending was
             # never answered positionally.
             _flush_unanswered_stubs()
@@ -2589,6 +2615,45 @@ def _realign_tool_result_names(messages: list[dict[str, Any]]) -> list[dict[str,
     return aligned
 
 
+def _ensure_valid_tail(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Last-line guarantee: no trailing run of 2+ same-role (assistant/user) rows leaves the wire
+    (llama.cpp 400 "Cannot have 2 or more assistant messages at the end of the list"). Bridge
+    spacers are dropped first; real rows are merged as a last resort."""
+    if len(messages) < 2:
+        return messages
+    role = messages[-1].get("role")
+    if role not in ("assistant", "user"):
+        return messages
+    run = 0
+    for msg in reversed(messages):
+        if msg.get("role") != role:
+            break
+        run += 1
+    if run < 2:
+        return messages
+    if role == "assistant":
+        head, tail = messages[:-run], messages[-run:]
+        real_tail = [m for m in tail if not _is_tools_bridge(m)]
+        if len(real_tail) < len(tail):
+            _ra().logger.info(
+                "Pre-call sanitizer: dropped %d bridge spacer(s) from a %d-row trailing assistant run",
+                len(tail) - len(real_tail), run,
+            )
+            if len(real_tail) < 2:
+                return head + real_tail
+            messages = head + real_tail
+        merged, made = _merge_consecutive_assistants(messages)
+        if made:
+            _ra().logger.info("Pre-call sanitizer: merged %d trailing same-role row(s) for wire tail validity", made)
+            return merged
+        return messages
+    merged, made = _merge_consecutive_users(messages)
+    if made:
+        _ra().logger.info("Pre-call sanitizer: merged %d trailing same-role row(s) for wire tail validity", made)
+        return merged
+    return messages
+
+
 def sanitize_api_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Fix orphaned tool_call / tool_result pairs before every LLM call; runs unconditionally (not
     gated on the compressor). Order matters: empty non-final messages are healed first so the
@@ -2600,7 +2665,8 @@ def sanitize_api_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     messages = _drop_results_without_ids(messages)
     messages = _pair_tool_calls_positionally(messages)
     messages = _dedupe_tool_call_ids(messages)
-    return _realign_tool_result_names(messages)
+    messages = _realign_tool_result_names(messages)
+    return _ensure_valid_tail(messages)
 
 
 _ACK_FUTURE_RE = re.compile(r"\b(i['’]ll|i will|let me|i can do that|i can help with that)\b")

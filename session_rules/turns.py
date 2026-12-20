@@ -1289,6 +1289,7 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
     "_pre_verify_synthetic",
     "_kanban_stop_synthetic",  # kanban worker stop-guard
     "_dropped_toolcall_nudge",  # internal retry instruction; must not replay as user context
+    "_merge_consecutive_tools_bridge",  # parallel-tool alternation spacer; in-memory only
 )
 
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
@@ -1296,7 +1297,21 @@ _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 
 def _is_ephemeral_scaffolding(msg: Any) -> bool:
     """True when ``msg`` is internal recovery scaffolding that must never reach the durable transcript."""
-    return isinstance(msg, dict) and any(msg.get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS)
+    if not isinstance(msg, dict):
+        return False
+    if any(msg.get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS):
+        return True
+    # Structural fallback for copies whose marker was stripped (wire-copy sweeps; resume/compaction
+    # replays): a "."-only assistant row with no tool calls/reasoning is the bridge shape and carries
+    # no information.
+    return (
+        msg.get("role") == "assistant"
+        and isinstance(msg.get("content"), str)
+        and msg.get("content").strip() == "."
+        and not msg.get("tool_calls")
+        and not msg.get("reasoning")
+        and not msg.get("reasoning_content")
+    )
 
 
 def _durable_content(content: Any) -> Any:
@@ -1521,8 +1536,26 @@ def _retire_leading_drops(kept: list[dict], leading: list[dict]) -> None:
         _remember_absorbed_row(kept[0], dropped, folded=False)
 
 
+def _is_tools_bridge(msg: Any) -> bool:
+    """True for the structural assistant spacer inserted by ``_merge_consecutive_tools`` (flag, or the
+    structural "."-only shape when wire-copy sweeps stripped the flag)."""
+    if not isinstance(msg, dict):
+        return False
+    if msg.get("_merge_consecutive_tools_bridge") is True:
+        return True
+    content = msg.get("content")
+    return (
+        msg.get("role") == "assistant"
+        and not msg.get("tool_calls")
+        and isinstance(content, str)
+        and content.strip() == "."
+        and not (msg.get("reasoning") or msg.get("reasoning_content") or msg.get("reasoning_details"))
+    )
+
+
 def _merge_consecutive_assistants(messages: list[dict]) -> tuple[list[dict], int]:
-    """Pass 0: merge consecutive assistant turns (codex interims exempt)."""
+    """Pass 0: merge consecutive assistant turns (codex interims exempt). Bridges are dropped
+    rather than merged so repair converges at its fixpoint."""
     repairs = 0
     collapsed: list[dict] = []
     for msg in messages:
@@ -1532,6 +1565,13 @@ def _merge_consecutive_assistants(messages: list[dict]) -> tuple[list[dict], int
             and isinstance(msg, dict) and msg.get("role") == "assistant"
             and not _is_codex_interim(msg) and not _is_codex_interim(prev)
         ):
+            if _is_tools_bridge(prev):
+                collapsed[-1] = msg
+                repairs += 1
+                continue
+            if _is_tools_bridge(msg):
+                repairs += 1
+                continue
             # A provisional verification candidate is superseded, not unioned.
             if prev.get("finish_reason") in {"verification_required", "verify_hook_continue"}:
                 _count_unnamed_row(msg, prev)
@@ -1633,10 +1673,35 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
     return merged, repairs
 
 
+def _merge_consecutive_tools(messages: list[dict]) -> tuple[list[dict], int]:
+    """Pass 3: insert an in-memory assistant bridge between adjacent ``tool`` rows with distinct
+    tool_call_ids (parallel execution lands them back-to-back; strict providers reject tool->tool).
+    Content is "." (never empty: payloadless rows heal into the "[response interrupted]" marker,
+    which models echo back). Same-id rows are duplicates and left alone."""
+    repairs = 0
+    bridged: list[dict] = []
+    for msg in messages:
+        prev = bridged[-1] if bridged and isinstance(bridged[-1], dict) else None
+        if (
+            prev is not None
+            and prev.get("role") == "tool"
+            and isinstance(msg, dict) and msg.get("role") == "tool"
+            and (prev.get("tool_call_id") or "") != (msg.get("tool_call_id") or "")
+        ):
+            bridged.append({"role": "assistant", "content": ".", "_merge_consecutive_tools_bridge": True})
+            repairs += 1
+        bridged.append(msg)
+    return bridged, repairs
+
+
 _SEQUENCE_REPAIR_PASSES = (
     project_partial_batches, _merge_consecutive_assistants, drop_stray_tool_results, prune_unanswered_tool_calls,
     order_tool_results_by_call, _merge_consecutive_users,
 )
+
+# Repair runs to a fixpoint: passes 1-2 remove rows and can create adjacency pass 0 already ran past.
+_MAX_SEQUENCE_REPAIR_ROUNDS = 3
+
 
 def _normalize_sentinel_encoded_content(messages: list[dict]) -> None:
     """Decode any sentinel-encoded row content in place before the alternation passes run, so an
@@ -1654,22 +1719,29 @@ def _normalize_sentinel_encoded_content(messages: list[dict]) -> None:
             # it makes the append-only flush re-append this user turn as a duplicate.
 
 
-def repair_message_sequence(agent, messages: list[dict]) -> int:
-    """Collapse malformed role-alternation left in the live history; returns repair count.
-    Providers require strict alternation after the system message (violations: silent empty
-    responses or 400s); this is the pre-call belt for host-fed, resumed or replayed histories.
-    Passes in order: decode any sentinel-encoded multimodal rows (so an image is not merged as text);
-    project missing effects from durable batches; merge consecutive assistants (so the tool_call-id union is
-    known); the tool-run passes of ``session_rules.tool_result_order``; merge consecutive user turns.
-    A user turn directly after an assistant turn is valid and left alone.
+def repair_message_sequence(agent, messages: list[dict], *, insert_tool_bridges: bool = False) -> int:
+    """Repair stored or live history, preserving upstream partial-batch and call-order policy.
+
+    Strip ephemeral bridges before the contiguous-run passes. Apply durable batch recovery
+    before assistant folds, then repair to a fixpoint; only live callers receive fresh
+    bridges after every tool-run pass has finished.
     """
     if not messages:
         return 0
     _normalize_sentinel_encoded_content(messages)
-    repairs = 0
-    current = messages
-    for repair_pass in _SEQUENCE_REPAIR_PASSES:
-        current, made = repair_pass(current)
+    current = [msg for msg in messages if not _is_tools_bridge(msg)]
+    repairs = len(messages) - len(current)
+    passes = _SEQUENCE_REPAIR_PASSES
+    for _round in range(_MAX_SEQUENCE_REPAIR_ROUNDS):
+        round_repairs = 0
+        for repair_pass in passes:
+            current, made = repair_pass(current)
+            round_repairs += made
+        repairs += round_repairs
+        if round_repairs == 0:
+            break
+    if insert_tool_bridges:
+        current, made = _merge_consecutive_tools(current)
         repairs += made
     if repairs > 0:
         # Rewrite in place so persistence/return value/DB flush see the repaired sequence.

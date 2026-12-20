@@ -218,6 +218,43 @@ def finish_text_response(
     if _echo == "empty":
         final_response = ""
 
+    # Placeholder-echo guard: the pre-call wire sanitizer rewrites payloadless
+    # assistant rows into "[response interrupted]" so strict providers don't 400.
+    # Models that have learned that string can hand it back verbatim as their
+    # entire reply — a marker echo is not an answer. Empty it so the ladder
+    # below (nudge → retry → fallback → sentinel/explainer) decides the turn;
+    # the raw marker must never be delivered as the final response
+    # (repro: cron_synthetic_fixture delivered the marker itself).
+    from agent.agent_runtime_helpers import _INTERRUPTED_PLACEHOLDER
+    if (final_response or "").strip() == _INTERRUPTED_PLACEHOLDER:
+        logger.warning(
+            "Model echoed the wire-repair placeholder as its entire reply "
+            "(model=%s provider=%s finish_reason=%s) — treating response as empty",
+            agent.model, agent.provider, finish_reason,
+        )
+        agent._buffer_status(
+            "⚠️ Model repeated an internal repair marker instead of answering — "
+            "treating it as an empty response"
+        )
+        final_response = ""
+
+    # Punctuation-echo guard: same delivery-safety class as the placeholder above. The
+    # parallel-tool bridge carries "." on the wire; a model that imitates it hands back a
+    # bare "."/"/..."/"—" as its ENTIRE reply, which passes the non-empty gate and gets
+    # delivered (repro: 20260917_032526_da0dd3 delivered "." as the final answer).
+    from agent.agent_runtime_helpers import is_punctuation_only_reply
+    if is_punctuation_only_reply((final_response or "").strip()):
+        logger.warning(
+            "Model's entire reply is punctuation-only (%r) — treating response as empty "
+            "(model=%s provider=%s finish_reason=%s)",
+            final_response, agent.model, agent.provider, finish_reason,
+        )
+        agent._buffer_status(
+            "⚠️ Model replied with punctuation only instead of an answer — "
+            "treating it as an empty response"
+        )
+        final_response = ""
+
     # Think-block-only / empty content: recovery path.
     if not agent._has_content_after_think_block(final_response):
         _ev = recover_empty_response(

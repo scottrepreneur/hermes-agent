@@ -229,6 +229,12 @@ def _partial_stream_reply(agent: Any) -> Optional[str]:
     if not agent._has_content_after_think_block(partial):
         return None
     recovered = agent._strip_think_blocks(partial).strip()
+    from agent.agent_runtime_helpers import _INTERRUPTED_PLACEHOLDER, is_punctuation_only_reply
+    if is_punctuation_only_reply(recovered) or recovered == _INTERRUPTED_PLACEHOLDER:
+        logger.warning("Partial stream fragment is punctuation-only/placeholder (%r) — discarding", recovered)
+        agent._buffer_status("⚠️ Stream delivered no real content — treating as an empty response")
+        agent._current_streamed_assistant_text = ""
+        return None
     logger.info("Partial stream content delivered (%d chars) — using as final response", len(recovered))
     agent._emit_diagnostic_status("↻ Stream interrupted — using delivered content " "as final response")
     # A streamed fragment isn't a confirmed preview: gateway fallback delivery

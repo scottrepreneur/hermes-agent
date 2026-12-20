@@ -635,7 +635,7 @@ class SessionPersistenceMixin:
         while tail("_empty_recovery_synthetic", "_empty_terminal_sentinel"):
             messages.pop()
 
-    _repair_message_sequence = _forward("session_rules.turns", "repair_message_sequence")
+    _repair_message_sequence = _forward("agent.agent_runtime_helpers", "repair_message_sequence")
 
     def _flush_messages_to_session_db(self, messages: list[dict], conversation_history: Optional[list[dict]] = None):
         """Serialize direct and turn-boundary session flushes per agent."""
