@@ -3,12 +3,34 @@
 Policy/identity preparation only; transport and cursor ownership remain in cron.
 """
 
+import hashlib
 import logging
 import sqlite3
 from typing import Any, Optional
 from agent import report_delivery as reports
 
 logger = logging.getLogger(__name__)
+
+
+def _report_occurrence(job, text):
+    """Stable identity for one cron occurrence, following the legacy cron contract.
+
+    Identity sources, in order: execution_id, scheduled_instant, next_run_at.
+    Occurrences with none of these (preflight/incident alarms) fall back to a
+    content-derived incident identity hashed over the already-redacted delivery
+    text: repeat instances of the same alarm stay one occurrence, a changed
+    alarm gets a fresh identity, and redelivery of one occurrence stays
+    idempotent. Only these legacy sources are read; consulting any other key
+    would diverge from the legacy identity of the same occurrence.
+    """
+    identity = (
+        job.get("execution_id")
+        or job.get("scheduled_instant")
+        or job.get("next_run_at")
+    )
+    if identity:
+        return str(identity)
+    return "incident-" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _report_special_target_preflight(target, for_failure):
@@ -61,12 +83,12 @@ def _report_delivery_ticket(
     settings = job.get("report_delivery")
     if not settings or settings.get("mode") == "default":
         return reports.Ticket("native")
-    identity = job.get("execution_id")
-    event_id = (
-        f"{job['id']}:{identity}:{'failure' if for_failure else 'result'}"
-        if identity
-        else ""
-    )
+    # Legacy identity contract (execution_id -> scheduled_instant -> next_run_at,
+    # then a stable content-derived incident identity) so every occurrence gets a
+    # non-empty custody key, not just runs with an execution id.
+    occurrence = _report_occurrence(job, text)
+    job["_report_delivery_occurrence"] = occurrence
+    event_id = f"{job['id']}:{occurrence}:{'failure' if for_failure else 'result'}"
     canonical = {
         key: target.get(key) or ""
         for key in (
@@ -88,7 +110,9 @@ def _report_delivery_ticket(
         diagnostic=for_failure,
         attributes={
             "job_id": job["id"],
-            "execution_id": identity or "",
+            "execution_id": str(job.get("execution_id") or ""),
+            "scheduled_instant": str(job.get("scheduled_instant") or ""),
+            "next_run_at": str(job.get("next_run_at") or ""),
             "kind": "failure" if for_failure else "report",
         },
     )
@@ -103,7 +127,12 @@ def _report_delivery_ticket(
             ticket = reports.Ticket("retry", ticket.key, ticket.home)
     if ticket.action == "retry":
         job["_report_delivery_retry"] = True
-        errors.append("Report admission pending; original output retained")
+        job["_report_delivery_persisted"] = ticket.persisted
+        errors.append(
+            "Report admission pending; original output retained"
+            if ticket.persisted
+            else "Report admission failed; no durable report custody committed"
+        )
     elif ticket.action == "accepted":
         unverified.append("report provider custody (remote receipt pending)")
     return ticket
@@ -177,9 +206,13 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
 def _retain_report_retry(
     job, content, for_failure, delivery_errors, unverified_targets
 ):
+    # Retry custody follows the same occurrence identity as admission, so a
+    # no-execution occurrence keeps its original output queued instead of
+    # reporting pending with nothing retained.
+    identity = job.get("execution_id") or job.get("_report_delivery_occurrence")
     if (
         job.get("_report_delivery_retry")
-        and job.get("execution_id")
+        and identity
         and not job.get("_report_delivery_replay")
     ):
         from cron.delivery_queue import enqueue
@@ -187,9 +220,13 @@ def _retain_report_retry(
         # enqueue is idempotent, including while drain owns this same row. The full
         # original is retained; target journals prevent replay of known native success.
         try:
-            retry_id = (
-                f"report:{job['execution_id']}:{'failure' if for_failure else 'result'}"
+            # Execution IDs already identify runs globally: preserve their existing
+            # queue/tombstone keys. Fallback instants and incident hashes are only
+            # unique within a job, just like the admission event_id above.
+            retry_identity = (
+                identity if job.get("execution_id") else f"{job['id']}:{identity}"
             )
+            retry_id = f"report:{retry_identity}:{'failure' if for_failure else 'result'}"
             enqueue(retry_id, job, content, for_failure=for_failure)
             job["_report_delivery_queue_key"] = retry_id
             unverified_targets.append(
@@ -198,4 +235,6 @@ def _retain_report_retry(
         except (OSError, sqlite3.Error):
             delivery_errors.append(
                 "Could not queue report retry; output remains in report journal"
+                if job.get("_report_delivery_persisted")
+                else "Could not queue report retry; no durable custody remains"
             )

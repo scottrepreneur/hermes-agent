@@ -115,6 +115,10 @@ class Ticket:
     action: Literal["native", "accepted", "retry"]
     key: str = ""
     home: str = ""
+    # True once the lane intent is durably committed. A "retry" answer may only
+    # claim retained custody when this is set; without it the caller must report
+    # an explicit admission failure instead of a false "pending".
+    persisted: bool = False
 
 
 @contextmanager
@@ -215,6 +219,7 @@ def prepare(settings, envelope: ReportEnvelope) -> Ticket:
     Copy admits independent retry custody in this core journal, then permits native
     delivery even if its plugin is unavailable. Replace retains the caller on retry.
     """
+    persisted = False
     try:
         settings = validate_settings(settings)
         if settings["mode"] == "default":
@@ -239,9 +244,12 @@ def prepare(settings, envelope: ReportEnvelope) -> Ticket:
             row = conn.execute(
                 "SELECT payload,settings,alternate FROM lanes WHERE key=?", (key,)
             ).fetchone()
+        # The lane intent is durable from here on, before any plugin/native I/O:
+        # every later "retry" answer has real custody to point at.
+        persisted = True
         if row[0] != payload or row[1] != config:
             return Ticket(
-                "retry", key, home
+                "retry", key, home, True
             )  # conflict: retain both producer and old intent
         alternate = row[2]
         if alternate == "pending":
@@ -253,9 +261,9 @@ def prepare(settings, envelope: ReportEnvelope) -> Ticket:
             if alternate == "accepted"
             else "retry"
         )
-        return Ticket(action, key, home)
+        return Ticket(action, key, home, True)
     except (OSError, sqlite3.Error, ValueError, TypeError):
-        return Ticket("retry")
+        return Ticket("retry", persisted=persisted)
 
 
 def start_native(ticket: Ticket) -> bool:
