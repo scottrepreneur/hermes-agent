@@ -379,12 +379,20 @@ def iter_deleted_sqlite_sidecar_holders(db_path) -> list[tuple[int, str]]:
 
 def refuse_deleted_wal_generation(db_path) -> None:
     """Raise if any process holds a deleted WAL/SHM generation for *db_path*; called
-    *before* ``sqlite3.connect`` so a second opener cannot mint a replacement WAL inode."""
+    *before* ``sqlite3.connect`` so a second opener cannot mint a replacement WAL inode.
+
+    The raised error names the holder PID(s) so an operator or the updater's quiesce
+    barrier can stop the *right* process rather than guessing."""
     from persistence.sqlite._state.errors import _DELETED_WAL_GENERATION_MSG, DeletedWalGenerationError
-    if not iter_deleted_sqlite_sidecar_holders(db_path):
+    holders = iter_deleted_sqlite_sidecar_holders(db_path)
+    if not holders:
         return
-    logger.error(_DELETED_WAL_GENERATION_MSG)
-    raise DeletedWalGenerationError(_DELETED_WAL_GENERATION_MSG)
+    msg = _DELETED_WAL_GENERATION_MSG
+    pids = sorted({pid for pid, _ in holders})
+    if pids:
+        msg += f" Holder PID(s): {pids}."
+    logger.error(msg)
+    raise DeletedWalGenerationError(msg)
 
 
 # ── Retired WAL generation capture ──────────────────────────────────────────────────────────────
