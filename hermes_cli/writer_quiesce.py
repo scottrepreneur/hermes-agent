@@ -43,6 +43,7 @@ and does NOT swap into a still-poisoned path.
 from __future__ import annotations
 
 import logging
+import shlex
 import signal
 import time
 from dataclasses import dataclass, field
@@ -211,16 +212,20 @@ def build_writer_registry() -> list[WriterRecord]:
             else:
                 # A live spawner means a supervisor (Desktop) owns this backend.
                 sup = "desktop"
+            # Snapshot argv while alive; ledger display strings cannot preserve token boundaries.
+            from hermes_cli.main_dashboard import _dashboard_cmdline_for_pid
+            from hermes_cli.dashboard_procs import _hermes_home_for_pid as launch_home
+            argv = _dashboard_cmdline_for_pid(pid)
             record = WriterRecord(
                 kind=str(purpose),
                 profile=str(entry.get("profile") or "default"),
                 pid=pid,
                 create_time=entry.get("create_time"),
-                home=_hermes_home_for_pid(pid),
+                home=launch_home(pid, require_launch_identity=True),
                 supervisor=sup,
                 unit=unit,
                 cgroup=_get_pid_cgroup_path(pid),
-                detail={"argv": str(entry.get("argv") or "")},
+                detail={"argv": list(argv) if argv else []},
             )
             serves.append(record)
     except Exception as exc:
@@ -352,21 +357,26 @@ def start_writers(writers: list[WriterRecord]) -> list[WriterRecord]:
     reported so the caller can surface a manual recovery command.
     """
     from hermes_cli.main_dashboard import _try_restart_systemd_service, _respawn_dashboard_processes
-    from hermes_cli.dashboard_procs import _is_ephemeral_port_zero_backend, _filter_dashboard_respawn_candidates
+    from hermes_cli.main_dashboard import _extract_scope_from_cgroup
+    from hermes_cli.update_cmd_fleet import _wait_for_service_active
+    from hermes_cli.dashboard_procs import _filter_dashboard_respawn_candidates
     unrecovered: list[WriterRecord] = []
-    seen_units: set[str] = set()
+    unit_results: dict[tuple, bool] = {}
     manual: list[WriterRecord] = []
     for writer in writers:
         if writer.unit:
-            if writer.unit in seen_units:
-                continue
-            seen_units.add(writer.unit)
-            try:
-                if _try_restart_systemd_service(writer.unit, writer.cgroup):
-                    continue
-            except Exception as exc:
-                logger.debug("start_writers: unit restart %s failed: %s", writer.unit, exc)
-            unrecovered.append(writer)
+            scope = _extract_scope_from_cgroup(writer.cgroup) if writer.cgroup else None
+            key = (scope, writer.unit)
+            if key not in unit_results:
+                unit_results[key] = False
+                try:
+                    if _try_restart_systemd_service(writer.unit, writer.cgroup) and scope:
+                        cmd = ["systemctl", "--user"] if scope == "user" else ["systemctl"]
+                        unit_results[key] = _wait_for_service_active(cmd, writer.unit)
+                except Exception as exc:
+                    logger.debug("start_writers: unit restart %s failed: %s", writer.unit, exc)
+            if not unit_results[key]:
+                unrecovered.append(writer)
         else:
             manual.append(writer)
     # Manual respawn: one candidate per writer, deduped by the shared filter.
@@ -389,16 +399,115 @@ def start_writers(writers: list[WriterRecord]) -> list[WriterRecord]:
 
 def _argv_for_writer(writer: WriterRecord) -> Optional[list[str]]:
     """The recorded launch argv for a manual (non-unit) serve/dashboard writer."""
-    argv = (writer.detail or {}).get("argv") or ""
-    if not argv:
+    argv = (writer.detail or {}).get("argv") or []
+    if isinstance(argv, (list, tuple)):
+        return list(argv) or None
+    try:
+        return shlex.split(argv) or None  # compatibility with older string records
+    except ValueError:
         return None
-    return argv.split()
 
 
 # os.kill imported lazily so the module is importable under a stubbed os in tests.
 def os_kill(pid: int, sig) -> None:
     import os as _os
     _os.kill(pid, sig)
+
+
+def _restore_quiesced_writers(out, restarted_scoped_units=()) -> None:
+    """Discharge our stop custody, or retain exact unresolved records in the receipt."""
+    from hermes_cli import writer_quiesce
+    from hermes_cli.main_dashboard import _extract_scope_from_cgroup
+
+    def already_recovered(writer):
+        scope = _extract_scope_from_cgroup(writer.cgroup) if writer.cgroup else None
+        unit = (writer.unit or "").removesuffix(".service")
+        if not (scope and unit and f"{scope}/{unit}" in restarted_scoped_units):
+            return False
+        # A pre-update pause may mark a unit restarted BEFORE this barrier stopped
+        # it again. Historical bookkeeping is not evidence that it is active now.
+        from hermes_cli.update_cmd_fleet import _wait_for_service_active
+        cmd = ["systemctl", "--user"] if scope == "user" else ["systemctl"]
+        try:
+            return _wait_for_service_active(cmd, writer.unit)
+        except Exception:
+            return False  # unreadable activity never discharges stop custody
+
+    out.unrecovered_writers = [w for w in out.unrecovered_writers if not already_recovered(w)]
+    if not out.unrecovered_writers:
+        if out.stopped_writers:
+            out.record_receipt()
+        return
+    try:
+        out.unrecovered_writers = list(writer_quiesce.start_writers(out.unrecovered_writers))
+    except Exception as exc:
+        logger.debug("writer-quiesce recovery raised: %s", exc)
+    if out.unrecovered_writers:
+        out.incomplete = True
+        names = ", ".join(f"{w.unit or w.kind} (pid {w.pid}, home {w.home})"
+                          for w in out.unrecovered_writers)
+        message = f"state.db quiesce barrier rollback incomplete: {names} did not come back; start manually"
+        if message not in out.phase_errors:
+            out.phase_errors.append(message)
+        print(f"  ⚠ Could not restart after the barrier: {names} — start manually.")
+    out.record_receipt()
+
+
+def _pre_quiesce_non_gateway_writers(out) -> bool:
+    """Stop only this home's non-client writers before gateway restart.
+
+    Keep exact successful-stop records in ``out``: later pin refresh discovers live
+    backends only, and cannot resurrect a stopped one. The production restart owner
+    restores this custody on both success and abort. Refusal restores it here.
+    """
+    from hermes_cli import writer_quiesce
+    from hermes_cli.dashboard_procs import (
+        _exclude_pids_from_env, _is_ephemeral_port_zero_backend, _lock_owned_serve_pids,
+        _normalized_home_for_compare,
+    )
+    from hermes_cli._startup_fast import is_desktop_ssh_backend_argv
+    from hermes_constants import get_hermes_home
+
+    try:
+        registry = writer_quiesce.build_writer_registry()
+    except Exception as exc:
+        logger.debug("writer-quiesce barrier: registry enumeration failed: %s", exc)
+        return True
+
+    own_home = _normalized_home_for_compare(str(get_hermes_home()))
+    excluded = _exclude_pids_from_env() | _lock_owned_serve_pids()
+    non_gw = [w for w in registry if w.kind in ("dashboard", "serve")
+              and w.pid not in excluded and w.supervisor not in ("desktop", "desktop-ssh", "launchd")
+              and w.home and _normalized_home_for_compare(w.home) == own_home
+              and not _is_ephemeral_port_zero_backend(writer_quiesce._argv_for_writer(w) or [])
+              and not is_desktop_ssh_backend_argv(writer_quiesce._argv_for_writer(w) or [])]
+    if not non_gw:
+        return True
+
+    try:
+        failed = writer_quiesce.stop_writers(non_gw)  # returns failures, NOT successful stops
+        failed_pids = {w.pid for w in failed}
+        stopped = [w for w in non_gw if w.pid not in failed_pids]
+        out.stopped_writers.extend(stopped)
+        out.unrecovered_writers.extend(stopped)
+        out.record_receipt()  # retain custody before any later operation can abort
+        holders = writer_quiesce.wait_for_quiesce(get_hermes_home() / "state.db", budget_s=30.0)
+    except Exception as exc:
+        # Once stopping began, an unverified probe must not authorize a gateway restart.
+        out.phase_errors.append(f"state.db quiesce barrier failed: {exc}")
+        _restore_quiesced_writers(out)
+        return False
+
+    if holders or failed:
+        pids = sorted({pid for pid, _ in holders} | failed_pids)
+        out.phase_errors.append(
+            f"state.db quiesce barrier failed: holder(s) pids {pids} still hold a deleted WAL/SHM after the stop phase"
+        )
+        print(f"  ⚠ state.db quiesce barrier: pids {pids}; refusing to restart gateways. "
+              "Stop the named writer(s) and retry `hermes update`.")
+        _restore_quiesced_writers(out)
+        return False
+    return True
 
 
 def run_quiesce_barrier(

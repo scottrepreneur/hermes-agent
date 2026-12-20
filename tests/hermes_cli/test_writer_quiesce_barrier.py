@@ -42,6 +42,8 @@ from persistence.sqlite._state.dbfile import refuse_deleted_wal_generation
 
 
 def _writer(kind, pid, **kwargs) -> WriterRecord:
+    from hermes_constants import get_hermes_home
+    kwargs.setdefault("home", str(get_hermes_home()))
     return WriterRecord(kind=kind, profile="default", pid=pid, **kwargs)
 
 
@@ -491,7 +493,8 @@ def test_pre_quiesce_stops_non_gateway_writers_and_proceeds_when_clean(monkeypat
     assert fleet._pre_quiesce_non_gateway_writers(out) is True
     # Only the non-gateway writers were handed to the stop phase.
     assert stopped_order == [[202, 303]]
-    assert out.killed_pids == {202, 303}
+    assert out.killed_pids == set()
+    assert [w.pid for w in out.stopped_writers] == [202, 303]
     assert out.phase_errors == []
 
 
@@ -516,7 +519,8 @@ def test_pre_quiesce_fails_loud_and_blocks_restart_when_holder_survives(monkeypa
     out = _make_outcome()
     assert fleet._pre_quiesce_non_gateway_writers(out) is False
     assert "202" in out.phase_errors[0]
-    assert out.killed_pids == {202}
+    assert out.killed_pids == set()
+    assert [w.pid for w in out.stopped_writers] == [202]
 
 
 def test_pre_quiesce_restarts_writers_it_stopped_when_it_refuses(monkeypatch):

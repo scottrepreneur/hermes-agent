@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hermes_cli.update_cmd_common import _best_effort
+from hermes_cli.writer_quiesce import _pre_quiesce_non_gateway_writers, _restore_quiesced_writers
 from hermes_cli.update_host_obligation import PROFILE_MARKER_NAME
 from hermes_cli.update_inventory import _gateway_service_matches_profile
 
@@ -1556,6 +1557,9 @@ class _GatewayRestartOutcome:
     idle_on_demand_pids: set = field(default_factory=set)
     #: ``{pid: start time}`` of those gateways, read at the same moment: with the pid, which process each was.
     idle_on_demand_started: dict = field(default_factory=dict)
+    stopped_writers: list = field(default_factory=list)  # exact pre-stop launch custody
+    unrecovered_writers: list = field(default_factory=list)
+    receipt_details: dict = field(default_factory=dict)
 
     def fleet_probe_signals(self) -> tuple:
         """``(pre_restart_pids, killed_pids)`` with the unmapped stops and the idle on-demand gateways
@@ -1568,13 +1572,22 @@ class _GatewayRestartOutcome:
 
     def record_receipt(self, **extra) -> None:
         """Best-effort ``record_gateway_restart`` from the current bookkeeping."""
+        self.receipt_details.update(extra)
+        with suppress(Exception):
+            from dataclasses import asdict
+            from hermes_cli.update_receipt import record_fact
+            record_fact("writer_quiesce", {
+                "stopped_writers": [asdict(w) for w in self.stopped_writers],
+                "unrecovered_writers": [asdict(w) for w in self.unrecovered_writers],
+            })
         with suppress(Exception):
             from hermes_cli.update_receipt import record_gateway_restart
+            details = {"phase_error": "; ".join(self.phase_errors), **self.receipt_details}
             record_gateway_restart(
                 restarted_services=self.restarted_services, relaunched_profiles=self.relaunched_profiles,
                 externally_supervised_profiles=self.externally_supervised_profiles,
                 killed_pids=sorted(self.killed_pids), failed_units=self.failed_or_stale_units,
-                incomplete=self.incomplete, **extra,
+                incomplete=self.incomplete, **details,
             )
 
 
@@ -1720,90 +1733,6 @@ def _force_kill_stuck_gateways(killed_pids) -> None:
             _time.sleep(1.5)
 
 
-def _pre_quiesce_non_gateway_writers(out: "_GatewayRestartOutcome") -> bool:
-    """Stop dashboard/serve writers + verify no process holds the old state.db WAL/SHM
-    inode **before** the gateway restart replaces the sidecars.
-
-    This is the load-bearing atomicity guarantee for the deleted-WAL wedge:
-    if the gateway's new SQLite generation replaces the -wal/-shm sidecars while a
-    dashboard/serve still holds the old inode, that inode becomes deleted and every
-    later write is refused by the guard (see ``refuse_deleted_wal_generation``).
-    The pre-existing flow already restarts gateway first and dashboard/serve second
-    (``_finish_dashboard_update_cleanup``), so the start order is already correct;
-    the only missing guarantee is that dashboard/serve release their inodes before
-    the gateway's new generation lands.
-
-    Returns True on success (safe to proceed with the gateway restart). Returns
-    False when a holder does not clear within the quiesce budget (or a writer could
-    not be stopped): the caller must NOT restart the gateways (that would swap the
-    sidecars into a poisoned path) — it marks the update incomplete instead. On that
-    refusal we first restart the writers this barrier stopped, so a refusal never
-    leaves the dashboard/serve down (the skipped restart also skips the
-    ``_finish_dashboard_update_cleanup`` that would otherwise revive them).
-
-    Fail-safe: if the registry can't be enumerated, or the stop/quiesce phase itself
-    raises, we degrade to the legacy update behavior (proceed) — a barrier that can't
-    see writers provides no extra safety, and the guard still fails closed at open time.
-    """
-    from hermes_cli import writer_quiesce
-    from hermes_constants import get_hermes_home
-
-    try:
-        registry = writer_quiesce.build_writer_registry()
-    except Exception as exc:  # noqa: BLE001 — fail-safe, never block the update
-        logger.debug("writer-quiesce barrier: registry enumeration failed: %s", exc)
-        return True
-
-    non_gw = [w for w in registry if w.kind in ("dashboard", "serve")]
-    if not non_gw:
-        return True
-
-    try:
-        stopped = writer_quiesce.stop_writers(non_gw)
-        stopped_pids = {w.pid for w in stopped}
-        for w in non_gw:
-            out.killed_pids.add(w.pid)
-        db_path = get_hermes_home() / "state.db"
-        holders = writer_quiesce.wait_for_quiesce(db_path, budget_s=30.0)
-    except Exception as exc:  # noqa: BLE001 — fail-safe, never block the update
-        logger.debug("writer-quiesce barrier: stop/quiesce phase raised: %s", exc)
-        return True
-
-    if holders or stopped:
-        pids = sorted({pid for pid, _ in holders} | stopped_pids)
-        # Roll back our own stop before refusing. The caller skips the gateway restart
-        # on False, which also skips _finish_dashboard_update_cleanup — the only thing
-        # that would otherwise bring these back. Without this, a barrier timeout leaves
-        # the dashboard/serve stopped with no restore path (unit-managed backends stay
-        # down for good: the PartOf drop-in propagates stop, never start).
-        try:
-            unrecovered = writer_quiesce.start_writers(
-                [w for w in non_gw if w.pid not in stopped_pids]
-            )
-        except Exception as exc:  # noqa: BLE001 — rollback is best-effort, never mask the refusal
-            logger.debug("writer-quiesce barrier: rollback raised: %s", exc)
-            unrecovered = [w for w in non_gw if w.pid not in stopped_pids]
-        print()
-        print(
-            "  ⚠ state.db quiesce barrier: holder(s) still hold a deleted WAL/SHM after "
-            f"the stop phase (pids {pids}). Refusing to restart the gateways — that would "
-            "swap sidecars into a poisoned path. Stop the named writer(s) and retry "
-            "`hermes update`."
-        )
-        if unrecovered:
-            names = ", ".join(sorted({w.unit or w.kind for w in unrecovered}))
-            print(f"  ⚠ Could not restart after the barrier: {names} — start manually.")
-            out.phase_errors.append(
-                f"state.db quiesce barrier rollback incomplete: {names} did not come back"
-            )
-        out.phase_errors.append(
-            "state.db quiesce barrier failed: holder(s) pids "
-            f"{pids} still hold a deleted WAL/SHM after the stop phase"
-        )
-        return False
-    return True
-
-
 def _recover_after_restart_phase_abort(
     e, _pre_update_plan, out: _GatewayRestartOutcome, *, gateway_mode, restarted_scoped_units
 ) -> None:
@@ -1912,10 +1841,9 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
     # probe and are about to stop/drain — so an exception raised before we touch any gateway keeps this
     # empty (nothing to fail closed on), while a failure after we have stopped a discovered gateway lets the
     # handler fail closed on an empty survivor probe rather than reporting a clean update (#78574).
-    # Declared outside the restart try/except below (and never reset to None) so it's always safe to read
-    # afterwards even if that block raises before reaching its own restart bookkeeping — needed to forward
-    # already-restarted units to ``_refresh_dashboard_after_update`` (review on #83595).
+    # Keep scoped restart bookkeeping readable after a phase abort.
     restarted_scoped_units: set = set()
+    quiesce_passed = False
 
     try:
         # Every gateway helper the phase needs is imported up front so a broken gateway
@@ -1953,6 +1881,7 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
                 _write_gateway_update_exit_code(False)
             out.record_receipt(phase_error="; ".join(out.phase_errors) or None)
             return out
+        quiesce_passed = True
 
         _restart_systemd_gateway_units(
             out.restarted_services, out.failed_or_stale_units, restarted_scoped_units, _drain_budget,
@@ -1985,6 +1914,9 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
         _recover_after_restart_phase_abort(
             e, _pre_update_plan, out, gateway_mode=gateway_mode, restarted_scoped_units=restarted_scoped_units
         )
+    finally:
+        if quiesce_passed:
+            _restore_quiesced_writers(out, restarted_scoped_units)
 
     out.restarted_scoped_units = set(restarted_scoped_units)
     if not out.incomplete:
