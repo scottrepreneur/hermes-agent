@@ -22,8 +22,8 @@ from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
 from cron.report_delivery import (
-    _report_delivery_ticket, _report_special_target_preflight, _should_wrap_cron_response,
-    _cron_delivery_notify_enabled, _record_delivery_verification, _retain_report_retry,
+    _report_delivery_ticket, _report_special_target_preflight, _should_wrap_cron_response, _report_occurrence, _unresolved_delivery_outcome,
+    _cron_delivery_notify_enabled, _record_delivery_verification, _retain_report_retry, _deliver_native_report,
 )
 
 
@@ -1152,6 +1152,7 @@ class _TargetDelivery:
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
     run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
     shared_routes: bool = False
+    report_native_state: str = "uncertain"  # reset only with positive no-send evidence
 
     @property
     def is_relay(self) -> bool:
@@ -1341,6 +1342,7 @@ def _live_send_text(
 
     future = safe_schedule_threadsafe(_send_once(), t.loop)
     if future is None:
+        t.report_native_state = "none"
         target_errors.append("live adapter event loop scheduling failed")
         return False, False, None
     try:
@@ -1353,6 +1355,7 @@ def _live_send_text(
             dispatch["abandoned"] = not dispatch["started"]
         if dispatch["abandoned"]:
             future.cancel()
+            t.report_native_state = "none"
             msg = f"live adapter send to {t.where} timed out before the coroutine was dispatched"
             logger.warning("Job '%s': %s, falling back to standalone", job["id"], msg)
             target_errors.append(msg)
@@ -1375,6 +1378,9 @@ def _live_send_text(
         # Real send error (not a slow confirmation): fall through to standalone. The router raises
         # a failed SendResult's error string, so this is where send_path_degraded arrives. The
         # adapter's retryable verdict rides DeliverySendError.send_retryable (None if it didn't).
+        from gateway.platforms._shared import request_never_left
+        if request_never_left(ex):
+            t.report_native_state = "none"
         t.live_error = str(ex)
         t.live_retryable = getattr(ex, "send_retryable", None)
         target_errors.append(f"live adapter send failed: {ex}")
@@ -1390,6 +1396,8 @@ def _live_send_text(
         unverified_targets.append(t.where)
 
     if not send_success:
+        if _result_field(send_result, "delivery") == "none":
+            t.report_native_state = "none"
         if send_result is None:
             err, shape = "no response from adapter", "None"
         elif isinstance(send_result, dict):
@@ -1529,6 +1537,7 @@ def _deliver_via_live_adapter(
     partial failures (media, thread fallback) that surface even on success."""
     job = t.job
     route_thread_id, route_metadata, media_metadata = _live_route_metadata(t)
+    initial_errors, initial_unverified = len(delivery_errors), len(unverified_targets)
     delivered = False
     try:
         # Send cleaned text (MEDIA tags stripped) through the gateway's DeliveryRouter so it gets
@@ -1567,6 +1576,9 @@ def _deliver_via_live_adapter(
                 job["id"], t.platform_name, t.chat_id,
                 route_thread_id if route_thread_id is not None else "-",
                 delivered_message_id if delivered_message_id is not None else "-")
+            if (not timed_out and len(delivery_errors) == initial_errors
+                    and len(unverified_targets) == initial_unverified):
+                t.report_native_state = "delivered"
             delivered = True
             _seed_live_delivery_sessions(t, delivered_message_id)
     except Exception as e:
@@ -1589,6 +1601,11 @@ def _deliver_standalone(
         delivery_errors.extend(target_errors)
         return
     result, err = _standalone_send(t, content, media_files)
+    if isinstance(result, dict):
+        from gateway.platforms._shared import delivery_state
+        t.report_native_state = (delivery_state(result) if result.get("error")
+                                 else "delivered" if result.get("success") is True
+                                 and result.get("delivered") is not False else "uncertain")
     partial = False
     if err is None and result and result.get("error"):
         # Not inside an except block — the error comes from the result dict, no traceback.
@@ -1753,29 +1770,6 @@ def _prepare_target_delivery(
         deferred_report_thread=deferred_report_thread)
 
 
-def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
-    """``_deliver_result`` outcome when no target resolved: None (not a failure) for ``local`` and
-    origin-less ``origin`` (CLI jobs never capture an origin — a spurious error every run), else
-    an error string carrying ``skipped`` (destinations whose platform plugin is not loaded)."""
-    deliver_value = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
-    if deliver_value == "local":
-        return None
-    if deliver_value == "origin" and not skipped:
-        logger.info(
-            # deliver=origin with no resolvable origin and no configured home channels: treat as local
-            # rather than reporting an error. CLI-created jobs never capture a {platform, chat_id} origin,
-            # so failing here would make every CLI `deliver=origin` (or auto-detect) job emit a spurious "no
-            # delivery target resolved" error on every run (#43014). The output is still persisted in
-            # last_output for `cron list`/resume.
-            "Job '%s': deliver=origin but no origin or home channels — "
-            "skipping delivery (output saved in last_output)",
-            job.get("name", job.get("id", "?")))
-        return None
-    msg = "; ".join([f"no delivery target resolved for deliver={deliver_value}", *skipped])
-    logger.warning("Job '%s': %s", job["id"], msg)
-    return msg
-
-
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
@@ -1784,6 +1778,8 @@ def _deliver_result(
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
     job.pop("_report_delivery_retry", None)
+    job.pop("_report_delivery_persisted", None)
+    job.pop("_report_delivery_occurrence", None)
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     skipped: list = []
@@ -1886,6 +1882,8 @@ def _deliver_result(
         logger.warning("Job '%s': %s", job["id"], error)
     delivery_errors = list(skipped)
     reached = suppressed_targets = 0  # custody/native success vs policy suppression
+    if (job.get("report_delivery") or {}).get("mode") in ("copy", "replace"):
+        job["_report_delivery_occurrence"] = _report_occurrence(job, cleaned_delivery_content)
     for target in targets:
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.
@@ -1906,7 +1904,7 @@ def _deliver_result(
                 continue
             if disposition != "allowed":
                 job["_report_delivery_retry"] = True
-                delivery_errors.append("Report target not authorized/resolved; original output retained")
+                delivery_errors.append("Report target not authorized/resolved; admission withheld")
                 continue
         t = None
         if target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, _inbox.INBOX_PLATFORM, "local"):
@@ -1967,12 +1965,14 @@ def _deliver_result(
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
         target_errors: list = []
+        if ticket.key:
+            reached += _deliver_native_report(t, ticket, cleaned_delivery_content, media_files, delivery_errors, unverified_targets)
+            continue
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
             t, cleaned_delivery_content, media_files, target_errors=target_errors,
             delivery_errors=delivery_errors, unverified_targets=unverified_targets)
         native_reached = bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
         reached += native_reached
-        reports.finish_native(ticket, failed=not native_reached)
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.

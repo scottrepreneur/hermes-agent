@@ -343,6 +343,78 @@ def test_queue_multi_target_partial_admission_replay_skips_sent_native(
     ]
 
 
+@pytest.mark.parametrize("outcome", ["relay-response-loss", "native-response-loss", "failure", "partial", "none"])
+def test_native_uncertainty_survives_real_queue_replay(delivery_env, monkeypatch, outcome):
+    from cron import scheduler_delivery as sd
+
+    env = delivery_env
+    env.provider.action = "continue"
+    accepts = []
+    relay = outcome == "relay-response-loss"
+
+    def prepared(value, target, **kwargs):
+        return SimpleNamespace(
+            job=value, platform_name="discord", chat_id="chat-a", thread_id=None,
+            is_relay=relay, where="synthetic", deferred_report_thread=False,
+            live_adapter_ready=outcome.endswith("response-loss"), standalone_in_flight=False,
+            live_error=None, live_retryable=None,
+        )
+
+    def live(t, text, media, **kwargs):
+        accepts.append(text)
+        kwargs["target_errors"].append("response lost after remote acceptance")
+        return False
+
+    def standalone(t, text, media):
+        if outcome != "none":
+            accepts.append(text)
+        return {"success": False, "delivery": outcome if outcome in ("none", "partial") else "uncertain",
+                "error": "synthetic send failure"}, None
+
+    monkeypatch.setattr(sd, "_prepare_target_delivery", prepared)
+    monkeypatch.setattr(sd, "_deliver_via_live_adapter", live)
+    monkeypatch.setattr(sd, "_standalone_send", standalone)
+    monkeypatch.setattr(sd, "record_cron_delivery", lambda *a, **k: None)
+    delivery_queue.enqueue("execution-1", job(), "Original uncertain output")
+    for attempt in range(2):
+        assert scheduler.drain_delivery_queue({}, None) == 1
+        row = delivery_queue.get_status("execution-1")
+        assert row["status"] == "pending"
+        assert row["content"] == "Original uncertain output"
+        assert lanes(env)[0][1] == ("pending" if outcome == "none" else "sending")
+        with sqlite3.connect(delivery_queue.queue_path()) as conn:
+            conn.execute("UPDATE deliveries SET report_retry_after=0")
+    assert len(accepts) == (0 if outcome == "none" else 1)
+    assert env.sent == []
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_actual_live_failure_never_falls_back_or_replays(delivery_env, transport_loop, monkeypatch, partial):
+    from gateway.platforms.base import SendResult
+
+    env = delivery_env
+    env.provider.action = "continue"
+    accepts = []
+
+    async def send(*args, **kwargs):
+        accepts.append("remote accepted first chunk")
+        return SendResult(success=False, error="response lost", message_id="chunk-1" if partial else None,
+                          raw_response={"delivered_chunks": 1, "total_chunks": 2} if partial else None)
+
+    adapter = SimpleNamespace(send=send)
+    value = job()
+    delivery_queue.enqueue("execution-1", value, "Original live output")
+    for attempt in range(2):
+        assert scheduler.drain_delivery_queue({Platform.DISCORD: adapter}, transport_loop) == 1
+        row = delivery_queue.get_status("execution-1")
+        assert row and row["status"] == "pending" and row["content"] == "Original live output"
+        assert lanes(env)[0][1] == "sending"
+        with sqlite3.connect(delivery_queue.queue_path()) as conn:
+            conn.execute("UPDATE deliveries SET report_retry_after=0")
+    assert len(accepts) == 1
+    assert env.sent == []
+
+
 def test_direct_script_delivery_retains_a_real_retry_queue_owner(delivery_env):
     env = delivery_env
     reports._reset_for_tests()

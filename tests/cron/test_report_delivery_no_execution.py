@@ -81,6 +81,50 @@ def ticket_for(j, text="Synthetic report", for_failure=False):
 # --- _report_occurrence: legacy identity chain ------------------------------
 
 
+@pytest.mark.parametrize("for_failure", [False, True])
+@pytest.mark.parametrize("source", ["scheduled_instant", "next_run_at", "incident"])
+@pytest.mark.parametrize("platform", ["bot-chat", "room", "local", "inbox"])
+def test_refused_target_retains_original_before_admission(tmp_path, monkeypatch, source, platform, for_failure):
+    from cron import scheduler_delivery as sd, scheduler
+    from gateway.config import GatewayConfig
+
+    provider = Provider()
+    rd.register_provider(provider, scope=str(tmp_path))
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda: GatewayConfig())
+    monkeypatch.setattr(sd, "_resolve_delivery_targets", lambda *a, **k: [{"platform": platform, "chat_id": "synthetic"}])
+    monkeypatch.setattr(sd, "_report_special_target_preflight", lambda *a: "refused")
+    monkeypatch.setattr("cron.jobs.update_job", lambda *a, **k: None)
+    j = job(**({source: "2026-01-01T00:00:00Z"} if source != "incident" else {}))
+    original = "Original report bytes\n\nwith formatting"
+    error = sd._deliver_result(j, original, for_failure=for_failure)
+    assert "not authorized/resolved" in error
+    key = j["_report_delivery_queue_key"]
+    row = delivery_queue.get_status(key)
+    assert row["status"] == "pending" and row["content"] == original
+    assert bool(row["for_failure"]) is for_failure
+    assert json.loads(row["job_json"])["id"] == j["id"]
+    assert not provider.calls
+    assert not (tmp_path / "report_delivery/lanes.db").exists()
+    assert scheduler.drain_delivery_queue({}, None) == 1
+    row = delivery_queue.get_status(key)
+    assert row["status"] == "pending" and row["content"] == original
+    assert not provider.calls
+
+
+def test_refused_target_queue_failure_never_claims_retained(tmp_path, monkeypatch):
+    from cron import scheduler_delivery as sd
+    from gateway.config import GatewayConfig
+
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda: GatewayConfig())
+    monkeypatch.setattr(sd, "_resolve_delivery_targets", lambda *a, **k: [{"platform": "bot-chat", "chat_id": "synthetic"}])
+    monkeypatch.setattr(sd, "_report_special_target_preflight", lambda *a: "refused")
+    monkeypatch.setattr(delivery_queue, "enqueue", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("readonly")))
+    monkeypatch.setattr("cron.jobs.update_job", lambda *a, **k: None)
+    error = sd._deliver_result(job(scheduled_instant="2026-01-01T00:00:00Z"), "Original")
+    assert "no durable custody remains" in error
+    assert "output retained" not in error
+
+
 def test_execution_id_wins():
     j = job(execution_id="run-7", scheduled_instant="2026-01-01T00:00:00Z")
     assert _report_occurrence(j, "text") == "run-7"
