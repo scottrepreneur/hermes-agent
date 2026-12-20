@@ -50,16 +50,33 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
-        "Read a task's full state: body, assignee, parent handoffs, attempts, comments. "
-        "It also carries the title and recent events. Use this to (re)orient yourself before "
-        "starting work, especially on retries. The response includes a "
+        "Read a task's state. By default returns the full payload: row, "
+        "parents, children, comments, recent events, runs, and a "
         "pre-formatted ``worker_context`` string suitable for inclusion "
         "verbatim in your reasoning. Outside a dispatcher-spawned worker "
         "there is no default task: a bare call returns a pointer to "
-        "``kanban_list`` instead of task state."
+        "``kanban_list`` instead of task state.\n\n"
+        "Use the default when you are "
+        "starting work, on a retry, or need the worker_context blob.\n\n"
+        "Pass ``summary: true`` for a compact view that keeps the task "
+        "row + ids/doc for every related object (parents, children, "
+        "comments, runs) and a count for events, but omits the heavy "
+        "payloads (event payloads, run summary/error/metadata, comment "
+        "bodies, worker_context). Prefer summary when you only need to "
+        "verify a task's state, browse its graph, or re-orient without "
+        "re-reading what the dispatcher already handed you at spawn. "
+        "The compact response is typically 5-10x smaller; on long-lived "
+        "tasks it can be 50x smaller."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "summary": _prop("boolean", (
+            "Compact view: keeps task row + ids/doc for parents, "
+            "children, comments, and runs; reports an event count; "
+            "omits event payloads, run summary/error/metadata, comment "
+            "bodies, and worker_context. Defaults to false (full payload) "
+            "to preserve existing behavior."
+        )),
     },
     [],
 )

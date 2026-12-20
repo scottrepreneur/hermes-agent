@@ -1647,6 +1647,17 @@ def list_comments(conn: sqlite3.Connection, task_id: str) -> list[Comment]:
     return [Comment.from_row(r) for r in _task_rows(conn, "task_comments", task_id, "created_at ASC")]
 
 
+def list_comments_count(conn: sqlite3.Connection, task_id: str) -> int:
+    """Row count for ``task_comments`` on this task. Companion to ``list_comments``
+    used by the compact ``kanban_show(summary=True)`` payload — cheaper than
+    materializing the rows when only the count is needed for navigation."""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM task_comments WHERE task_id = ?", (task_id,)
+        ).fetchone()[0]
+    )
+
+
 def list_comments_after(
     conn: sqlite3.Connection, task_id: str, *, after_id: int = 0
 ) -> list[Comment]:
@@ -1776,6 +1787,17 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
 
 def list_events(conn: sqlite3.Connection, task_id: str) -> list[Event]:
     return [Event.from_row(r) for r in _task_rows(conn, "task_events", task_id, "created_at ASC, id ASC")]
+
+
+def list_events_count(conn: sqlite3.Connection, task_id: str) -> int:
+    """Row count for ``task_events`` on this task. Companion to ``list_events``
+    used by the compact ``kanban_show(summary=True)`` payload — lets the
+    caller see scale without materializing up-to-50 rows of payloads."""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ?", (task_id,)
+        ).fetchone()[0]
+    )
 
 
 def _insert_comment(
@@ -4046,6 +4068,17 @@ def list_runs(
     q += " ORDER BY started_at ASC, id ASC"
     rows = conn.execute(q, params).fetchall()
     return [Run.from_row(r) for r in rows]
+
+
+def list_runs_count(conn: sqlite3.Connection, task_id: str) -> int:
+    """Row count for ``task_runs`` on this task. Companion to ``list_runs`` used
+    by the compact ``kanban_show(summary=True)`` payload — see
+    ``list_events_count`` for the rationale (cheaper scale check)."""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,)
+        ).fetchone()[0]
+    )
 
 
 def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[Run]:

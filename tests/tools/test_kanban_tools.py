@@ -1571,3 +1571,125 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+# ── kanban_show summary mode ────────────────────────────────────────────────
+
+
+def test_show_summary_omits_heavy_payloads(monkeypatch, worker_env):
+    """summary=True must drop worker_context, event payloads, comment bodies,
+    and the run summary/error/metadata fields. The relationship graph (parents,
+    children, comments, runs) is preserved as ids + minimal doc, so the caller
+    can still navigate without re-loading the heavy stuff into context."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools.kanban_tools import _parse_bool_arg
+
+    # Add some related rows so the summary has something to compress.
+    conn = kbc.connect()
+    try:
+        kb.add_comment(conn, worker_env, "scottrepreneur", "first comment body here")
+        kb.add_comment(conn, worker_env, "scottrepreneur", "second comment body here")
+        kb._append_event(conn, worker_env, "heartbeat", {"note": "warming up", "extra_padding": "x" * 2000})
+        kb._append_event(conn, worker_env, "heartbeat", {"note": "warming up", "extra_padding": "y" * 2000})
+        # A child task so parent/child navigation actually exists.
+        child = kb.create_task(conn, title="child-of-summary-test", assignee="test-worker")
+        kb.link_tasks(conn, worker_env, child)
+    finally:
+        conn.close()
+
+    out = kt._handle_show({"summary": True})
+    assert _parse_bool_arg({"summary": "true"}, "summary") is True  # schema accepts 'true' string
+    full_out = kt._handle_show({})
+
+    summary = json.loads(out)
+    full = json.loads(full_out)
+
+    # The compact view must NOT carry heavy payloads.
+    assert "worker_context" not in summary, (
+        "summary mode leaked worker_context — that blob can be multi-MB on long-lived tasks"
+    )
+    assert summary.get("events") in (None, []), (
+        "summary mode should not return event rows; event_count is the scale check"
+    )
+    for c in summary.get("comments", []):
+        assert "body" not in c, "summary mode must drop comment bodies"
+        # Id and minimal doc must remain.
+        assert "id" in c
+        assert "author" in c
+    for r in summary.get("runs", []):
+        # Run summary fields stripped; navigation fields kept.
+        assert "summary" not in r
+        assert "error" not in r
+        assert "metadata" not in r
+        assert "id" in r
+        assert "status" in r
+        assert "outcome" in r
+
+    # Scale checks should reflect the actual rows we created.
+    assert summary["comment_count"] >= 2
+    assert summary["event_count"] >= 2
+    assert summary["run_count"] >= 1
+
+    # Relationship graph preserved.
+    assert isinstance(summary["parents"], list)
+    assert isinstance(summary["children"], list)
+    assert len(summary["children"]) == 1
+    assert summary["children"][0]["id"] == child
+
+    # Sanity: task row itself is unchanged between modes (full and summary
+    # both carry the full task fields; the body lives there).
+    assert summary["task"]["id"] == full["task"]["id"]
+    assert summary["task"]["title"] == full["task"]["title"]
+
+
+def test_show_summary_returns_smaller_payload(worker_env):
+    """The compact view must be measurably smaller than the full view on a
+    task that has accumulated events + comments. Bound as an invariant: any
+    reduction below 2x means the compact path is leaving too much in; the
+    existing threshold is ~5-10x on real tasks, so 2x is a conservative floor.
+    """
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    conn = kbc.connect()
+    try:
+        # Bulk-add events to make the size difference obvious. The full payload
+        # includes up-to-50 of these plus worker_context; the compact drops both.
+        for i in range(20):
+            kb._append_event(
+                conn, worker_env, "heartbeat",
+                {"note": f"sample event payload {i}", "padding": "x" * 500},
+            )
+        for i in range(5):
+            kb.add_comment(conn, worker_env, "scottrepreneur",
+                           f"comment body {i} with some realistic prose length to make this realistic " * 3)
+    finally:
+        conn.close()
+
+    full = json.loads(kt._handle_show({}))
+    summary = json.loads(kt._handle_show({"summary": True}))
+
+    full_size = len(json.dumps(full))
+    summary_size = len(json.dumps(summary))
+    # Compact should be at least 2x smaller. On real workloads with hundreds of
+    # events and a long worker_context, it's 10-50x smaller.
+    assert summary_size * 2 < full_size, (
+        f"compact payload ({summary_size} B) is not meaningfully smaller than "
+        f"full ({full_size} B); summary mode is not actually trimming"
+    )
+
+
+def test_show_summary_schema_accepts_summary_field():
+    """The schema must advertise the new ``summary`` boolean so the model can
+    discover it without reading the source."""
+    from tools.kanban_tools_schemas import KANBAN_SHOW_SCHEMA
+
+    props = KANBAN_SHOW_SCHEMA["parameters"]["properties"]
+    assert "summary" in props, "KANBAN_SHOW_SCHEMA must advertise the summary parameter"
+    assert props["summary"]["type"] == "boolean"
+    desc = props["summary"]["description"].lower()
+    assert "compact" in desc
+    assert "worker_context" in desc

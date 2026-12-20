@@ -690,7 +690,16 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
-    """Full task state: row, parents, children, comments, runs, last 50 events."""
+    """Full task state: row, parents, children, comments, runs, last 50 events.
+
+    ``summary: true`` returns a compact view that keeps the task row + ids/doc
+    for parents/children/comments/runs and an event count, omitting the heavy
+    payloads (event payloads, run summary/error/metadata, comment bodies,
+    worker_context). Long-lived tasks with hundreds of events accumulate
+    multi-MB worker_context blobs and full event lists; the compact view
+    keeps the relationship graph navigable without re-loading them into the
+    caller's context. See ``KANBAN_SHOW_SCHEMA`` for the full rationale.
+    """
     tid = _default_task_id(args.get("task_id"))
     if not tid:
         # No dispatcher task in scope and no explicit id: the caller asked "what
@@ -703,22 +712,72 @@ def _handle_show(args: dict, **kw) -> str:
                 "task to show by default. Call kanban_list to see task ids on "
                 "the board, then kanban_show(task_id=<id>) for full state."),
         })
+    summary_mode = _parse_bool_arg(args, "summary")
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        return json.dumps({
-            "task": _fields(task, _TASK_FIELDS),
-            "parents": kb.parent_ids(conn, tid),
-            # Non-terminal parents; on a running card this means the dependency
-            # gate is not holding it and kanban_complete will refuse.
-            "unsatisfied_parents": [
-                {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
-            "children": kb.child_ids(conn, tid),
-            "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
-            # Capped; full log via CLI.
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
-            "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
-            # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)})
+        if summary_mode:
+            return _show_summary_payload(kb, conn, tid, task)
+        return _show_full_payload(kb, conn, tid, task)
+
+
+def _show_full_payload(kb: Any, conn: Any, tid: str, task: Any) -> str:
+    return json.dumps({
+        "task": _fields(task, _TASK_FIELDS),
+        "parents": kb.parent_ids(conn, tid),
+        # Non-terminal parents; on a running card this means the dependency
+        # gate is not holding it and kanban_complete will refuse.
+        "unsatisfied_parents": [
+            {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
+        "children": kb.child_ids(conn, tid),
+        "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
+        # Capped; full log via CLI.
+        "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
+        "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
+        # Same string build_worker_context hands the dispatcher at spawn time.
+        "worker_context": kb.build_worker_context(conn, tid)})
+
+
+def _show_summary_payload(kb: Any, conn: Any, tid: str, task: Any) -> str:
+    """Compact view: keep the relationship graph (ids + minimal doc) but
+    drop the heavy payloads. ``comment_count`` / ``event_count`` /
+    ``run_count`` give the caller a quick scale check; full content is
+    available via the same tool with ``summary: false``.
+    """
+    return json.dumps({
+        "task": _fields(task, _TASK_FIELDS),
+        "parents": [
+            {"id": pid, "title": _task_title_for_id(kb, conn, pid)}
+            for pid in kb.parent_ids(conn, tid)
+        ],
+        "children": [
+            {"id": cid, "title": _task_title_for_id(kb, conn, cid)}
+            for cid in kb.child_ids(conn, tid)
+        ],
+        "comment_count": kb.list_comments_count(conn, tid),
+        "comments": [
+            {"id": c.id, "author": c.author, "created_at": c.created_at}
+            for c in kb.list_comments(conn, tid)
+        ],
+        "event_count": kb.list_events_count(conn, tid),
+        "run_count": kb.list_runs_count(conn, tid),
+        "runs": [
+            {"id": r.id, "profile": r.profile, "status": r.status,
+             "outcome": r.outcome, "started_at": r.started_at,
+             "ended_at": r.ended_at}
+            for r in kb.list_runs(conn, tid)
+        ],
+    })
+
+
+def _task_title_for_id(kb: Any, conn: Any, tid: str) -> Optional[str]:
+    """Resolve a task's title for compact view; returns None if the task is
+    missing (deleted between the show and a parent/child lookup — defensive
+    against link rows orphaned by task deletion)."""
+    try:
+        row = kb.get_task(conn, tid)
+    except Exception:
+        return None
+    return getattr(row, "title", None) if row is not None else None
 
 
 @_kanban_handler("kanban_list")
