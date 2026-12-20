@@ -69,6 +69,7 @@ from cron.inbox import script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
 from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
+from hermes_cli.report_delivery_settings import UNSET, REPORT_DELIVERY_SCHEMA
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -786,6 +787,7 @@ def _action_create(a: dict[str, Any]) -> str:
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
+            **({"report_delivery": a["report_delivery"]} if a["report_delivery"] is not UNSET else {}),
             **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
                if a["paused"] is not False or a["paused_reason"] is not None else {}))
     except CronSchedulerRegistrationError as exc:
@@ -944,6 +946,8 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
         updates["catch_up"] = a["catch_up"]
     if a["wrap_response"] is not None:
         updates["wrap_response"] = _wrap_response_override(a["wrap_response"])
+    if a["report_delivery"] is not UNSET:
+        updates["report_delivery"] = a["report_delivery"]
     if skills is not None or skill is not None:
         canonical_skills = _canonical_skills(skill, skills)
         updates["skills"] = canonical_skills
@@ -1161,7 +1165,8 @@ def cronjob(
     interpreter: Optional[str] = None,
     timezone: Optional[str] = None,
     grace_minutes: Optional[int | str] = None,
-    jitter_seconds: Optional[int | str] = None) -> str:
+    jitter_seconds: Optional[int | str] = None,
+    report_delivery: Any = UNSET) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
     try:
@@ -1246,6 +1251,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
                 "type": "boolean",
                 "description": "Runs missed while the machine was off: true = run once on return, false = skip. Omit for the default (recurring run once, one-shots skip)."
             },
+            "report_delivery": REPORT_DELIVERY_SCHEMA,
             "wrap_response": {
                 "type": "string",
                 "enum": ["on", "off", "inherit"],
@@ -1336,6 +1342,7 @@ def _cronjob_handler(args, **kw):
         monitor_url=_mon_url,
         session_id=kw.get("session_id"),
         paused=args.get("paused", False),
+        report_delivery=args.get("report_delivery", UNSET),
         **{key: args.get(key) for key in _HANDLER_FORWARDED_ARGS},
     )
 

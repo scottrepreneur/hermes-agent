@@ -952,6 +952,10 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     # One method per row of plugins_registrars.py's table, which also holds each method's docstring.
 
     @scoped_provider_registrar
+    def register_report_delivery_provider(self, provider):
+        return register_scoped_provider(self, "register_report_delivery_provider", provider)
+
+    @scoped_provider_registrar
     def register_login_backend(self, provider):
         return register_scoped_provider(self, "register_login_backend", provider)
 

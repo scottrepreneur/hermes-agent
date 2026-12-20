@@ -16,6 +16,7 @@ import weakref
 from typing import Any, Callable, Optional
 
 from agent.i18n import t
+from agent.report_delivery import ReportDeliveryRetry
 
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
@@ -698,14 +699,55 @@ class _KanbanNotification:
         sub, adapter = self.sub, self.adapter
         delivery_metadata = sub.get("delivery_metadata")
         metadata: dict[str, Any] = dict(delivery_metadata) if isinstance(delivery_metadata, dict) else {}
+        report_settings = metadata.pop("report_delivery", None)
         if sub.get("thread_id") and not metadata.get("thread_id"):
             metadata["thread_id"] = sub["thread_id"]
+        from agent import report_delivery as reports
         _send_res = None
+        skip_native = False
+        ticket = reports.Ticket("native")
         async def send_ping():
-            nonlocal _send_res
+            nonlocal _send_res, skip_native, ticket
+            settings = report_settings
+            if settings and settings.get("mode") != "default":
+                from gateway.kanban_watchers import allowed_kanban_artifact_paths
+                paths = (allowed_kanban_artifact_paths(adapter, getattr(ev, "payload", None), self.task)
+                         if ev.kind in ("completed", "review_requested") else [])
+                # Subscription primary key + transport discriminators, never an adapter handle.
+                target = {"platform": self.platform_str, "chat_id": sub["chat_id"],
+                          "thread_id": sub.get("thread_id") or "", "subscriber": self.task_id,
+                          "transport": f"{type(adapter).__module__}.{type(adapter).__qualname__}"}
+                for key in ("scope_id", "user_id", "user_id_alt", "parent_chat_id"):
+                    target[key] = sub.get(key) or metadata.get(key) or ""
+                event_id = (f"{self.board_slug}:{self.task_id}:{ev.id}:{ev.kind}"
+                            if getattr(ev, "id", None) and self.board_slug else "")
+                envelope = reports.make_envelope("kanban", event_id, target, msg, paths,
+                                                 diagnostic=diagnostic_event(ev),
+                                                 attributes={"board": self.board_slug, "task": self.task_id,
+                                                             "event_seq": ev.id, "kind": ev.kind})
+                ticket = await asyncio.to_thread(reports.prepare, settings, envelope)
+                if ticket.action == "retry":
+                    raise reports.ReportDeliveryRetry("Report admission unavailable; original event retained")
+                skip_native = ticket.action == "accepted"
+                if not skip_native:
+                    skip_native = not await asyncio.to_thread(reports.start_native, ticket)
+                if skip_native:
+                    return
             _send_res = await adapter.send(sub["chat_id"], msg, metadata=metadata)
+            if ticket.key and getattr(_send_res, "success", True) is False:
+                # A false result may follow remote acceptance or a partial chunk
+                # send. Retryability/error text cannot prove non-delivery.
+                if (getattr(_send_res, "definitely_not_sent", False) is not True
+                        or getattr(_send_res, "message_id", None)
+                        or getattr(_send_res, "continuation_message_ids", ())):
+                    raise reports.ReportDeliveryRetry(
+                        "Native report outcome uncertain; reconciliation required"
+                    )
+                await asyncio.to_thread(reports.finish_native, ticket, failed=True)
         if not await present_notification(send_ping, platform=self.platform_str, diagnostic=diagnostic_event(ev)):
             return False
+        if skip_native:
+            return True
         # SendResult(success=False) without an exception is a FAILED delivery
         # (else the event is lost); None / non-SendResult keeps the
         # "no exception == delivered" contract.
@@ -726,6 +768,7 @@ class _KanbanNotification:
                 )
             except Exception as art_exc:
                 logger.debug("kanban notifier: artifact delivery for %s failed: %s", self.task_id, art_exc)
+        await asyncio.to_thread(reports.finish_native, ticket)
         return True
 
     async def _send_pings(self) -> bool:
@@ -757,6 +800,9 @@ class _KanbanNotification:
                     event_id=ev.id,
                 ))
                 self.clear_failures()
+            except ReportDeliveryRetry:
+                await self.rewind()
+                return False
             except Exception as exc:
                 await self.delivery_failed(
                     "kanban notifier: send failed for %s on %s (attempt %d/%d): %s", (self.task_id, self.platform_str),

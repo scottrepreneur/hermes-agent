@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 
 from hermes_cli import kanban_constants as kc
+from hermes_cli.report_delivery_settings import UNSET, parse_report_delivery
 
 
 def _arg(*flags: str, **kw):
@@ -403,6 +404,8 @@ _SPECS = [
         _arg("--notifier-profile",
              help="Profile gateway that owns/delivers this subscription (default: active profile)"),
         # choices: single source of truth shared with the DB/watcher enum.
+        _arg("--report-delivery", type=parse_report_delivery, default=UNSET, metavar="JSON",
+             help="Report delivery settings JSON; null restores native. Re-subscribe to edit."),
         _arg("--delivery-mode", choices=kc.NOTIFY_DELIVERY_MODES,
              help="How the kanban-notifier reacts to terminal events for this "
                   "subscription: 'notify' (passive message only; default), "

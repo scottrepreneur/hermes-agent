@@ -1561,6 +1561,10 @@ class SendResult:
     link_fallback: bool = False  # a media URL went out as text in place of a refused upload: not delivered media
     # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`: branch on it, not on ``error`` text.
     error_kind: Optional[str] = None
+    # True only with positive evidence that NO part of this send was accepted.
+    # Includes every chunk/internal attempt; timeouts, response loss, retryable
+    # errors and partial sends are NOT evidence. Existing adapters default unknown.
+    definitely_not_sent: bool = False
 
 
 # Longest server ``retry_after`` ``_send_with_retry`` will sleep inline. Longer penalties return the

@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 from hermes_cli.kanban_constants import NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
 
+from hermes_cli.report_delivery_settings import UNSET, validate_report_delivery
+
 _SCALAR_TYPES = (str, int, float, bool)
 
 # Subscription primary key predicate; every per-row statement below binds
@@ -43,6 +45,8 @@ def _encode_notify_delivery_metadata(metadata: Optional[Mapping[str, Any]]) -> O
         for key, value in metadata.items()
         if value is not None and isinstance(value, _SCALAR_TYPES)
     }
+    if "report_delivery" in metadata:
+        clean["report_delivery"] = validate_report_delivery(metadata["report_delivery"])
     if not clean:
         return None
     return json.dumps(clean, sort_keys=True, separators=(",", ":"))
@@ -59,7 +63,8 @@ def _decode_notify_delivery_metadata(raw: Any) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {str(key): value for key, value in data.items() if isinstance(value, _SCALAR_TYPES)}
+    return {str(key): value for key, value in data.items()
+            if isinstance(value, _SCALAR_TYPES) or (key == "report_delivery" and isinstance(value, dict))}
 
 
 def add_notify_sub(
@@ -75,6 +80,7 @@ def add_notify_sub(
     notifier_profile: Optional[str] = None,
     delivery_mode: Optional[str] = None,
     delivery_metadata: Optional[Mapping[str, Any]] = None,
+    report_delivery: Any = UNSET,
 ) -> None:
     """Register a gateway source wanting terminal-state notifications for
     ``task_id``; idempotent on (task, platform, chat, thread).
@@ -85,10 +91,20 @@ def add_notify_sub(
     existing row's value. ``delivery_mode``: ``None`` leaves an existing row
     untouched, an explicit valid value is last-write-wins, unknown falls back
     to ``"notify"``. ``delivery_metadata`` merges supplied routing anchors
-    into an existing row so re-subscribing never discards them. New subs start
-    caught up (``last_event_id`` =
+    into an existing row so re-subscribing never discards them.
+    ``report_delivery`` is persisted under ``delivery_metadata``. Omission keeps
+    existing settings; explicit None restores native delivery. Supplied settings
+    are validated before any SQL mutation. Routing anchors and the event cursor
+    are retained when re-subscribing to edit settings.
+    New subs start caught up (``last_event_id`` =
     ``MAX(task_events.id)``) so the notifier never replays history at boot.
     """
+    # Validate all supplied settings before opening a transaction or mutating the row.
+    supplied_metadata = dict(delivery_metadata or {})
+    if report_delivery is not UNSET:
+        supplied_metadata["report_delivery"] = report_delivery
+    if "report_delivery" in supplied_metadata:
+        supplied_metadata["report_delivery"] = validate_report_delivery(supplied_metadata["report_delivery"])
     valid_mode = delivery_mode if delivery_mode in _NOTIFY_DELIVERY_MODES else None
     # api_server is stateless: the adapter has no send(), the wake self-post IS
     # the delivery. A plain 'notify' default would leave those subs with no
@@ -102,8 +118,8 @@ def add_notify_sub(
         ).fetchone()
         existing_metadata = _decode_notify_delivery_metadata(existing["delivery_metadata"]) if existing else {}
         merged_metadata = dict(existing_metadata)
-        if delivery_metadata:
-            merged_metadata.update(delivery_metadata)
+        if supplied_metadata:
+            merged_metadata.update(supplied_metadata)
         if chat_type:
             # The column defaults to 'dm' when no type is given; the metadata copy records that a
             # caller really supplied one, which the notifier's route gate takes as evidence.

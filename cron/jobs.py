@@ -1814,6 +1814,7 @@ def create_job(
     grace_minutes: Optional[int] = None,
     jitter_seconds: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    report_delivery: Optional[dict[str, Any]] = None,
     _paused_draft: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
@@ -1830,6 +1831,9 @@ def create_job(
     (0 = never catch up). jitter_seconds: each cron slot starts a fixed 0..N seconds late
     (None/0 = on time; one-shots and manual runs are exact). wrap_response: None inherits
     cron.wrap_response, a bool overrides it."""
+    if report_delivery is not None:
+        from hermes_cli.report_delivery_settings import validate_report_delivery
+        report_delivery = validate_report_delivery(report_delivery)
     validate_pause_options(paused, paused_reason)
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
     # Normalize repeat: treat 0 or negative values as None (infinite). String forms
@@ -1916,7 +1920,7 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("jitter_seconds", f["jitter_seconds"]), ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
-        ("paused_draft", _paused_draft),
+        ("paused_draft", _paused_draft), ("report_delivery", report_delivery),
     ):
         if value is not None:
             job[key] = value
@@ -2101,6 +2105,12 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
     bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
     if bad_fields:
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
+
+    # Validate before touching any candidate record or the caller's update dict.
+    updates = dict(updates)
+    if "report_delivery" in updates:
+        from hermes_cli.report_delivery_settings import validate_report_delivery
+        updates["report_delivery"] = validate_report_delivery(updates["report_delivery"])
 
     def apply(jobs, i, job):
         _rederive_repeat_for_schedule_change(job, updates)

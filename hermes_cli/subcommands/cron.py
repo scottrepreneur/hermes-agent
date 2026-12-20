@@ -68,6 +68,9 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_create.add_argument("--repeat", type=int, help="Optional repeat count")
     _add_catch_up(cron_create)
     _add_wrap_response(cron_create)
+    from hermes_cli.report_delivery_settings import parse_report_delivery, UNSET
+    cron_create.add_argument("--report-delivery", type=parse_report_delivery, default=UNSET,
+                             metavar="JSON", help="Report delivery settings JSON; null restores native delivery.")
     cron_create.add_argument("--skill", dest="skills", action="append",
         help="Attach a skill. Repeat to add multiple skills.")
     cron_create.add_argument("--script",
@@ -147,6 +150,8 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--repeat", type=int, help="New repeat count")
     _add_catch_up(cron_edit)
     _add_wrap_response(cron_edit, allow_inherit=True)
+    cron_edit.add_argument("--report-delivery", type=parse_report_delivery, default=UNSET,
+                           metavar="JSON", help="Replace report delivery settings; null restores native delivery.")
     cron_edit.add_argument("--skill", dest="skills", action="append",
         help="Replace the job's skills with this set. Repeat to attach multiple skills.")
     cron_edit.add_argument("--add-skill", dest="add_skills", action="append",

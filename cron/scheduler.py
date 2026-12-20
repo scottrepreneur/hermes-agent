@@ -1340,6 +1340,8 @@ def drain_delivery_queue(adapters, loop) -> int:
     """Send queued worker results through this gateway's live adapters."""
     from cron.delivery_queue import _path, drain
 
+    from agent.report_delivery import drain_pending
+    drain_pending()
     # Only restart-safe workers create the queue file.  Every gateway (macOS,
     # Windows, launchd, Docker) runs this housekeeping tick, so skip the sqlite
     # open/create entirely until a worker has actually queued something.

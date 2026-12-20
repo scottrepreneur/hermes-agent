@@ -33,6 +33,7 @@ from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
 from hermes_cli.kanban_parser import build_parser
+from hermes_cli.report_delivery_settings import UNSET
 
 
 # --- Flag parsing helpers ---
@@ -1200,6 +1201,8 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
             notifier_profile=args.notifier_profile or _profile_author(),
             delivery_mode=getattr(args, "delivery_mode", None),
             delivery_metadata=delivery_metadata or None,
+            **({"report_delivery": args.report_delivery}
+               if getattr(args, "report_delivery", UNSET) is not UNSET else {}),
         )
     print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{thread_id}" if thread_id else "") + f" to {args.task_id}")
     return 0
@@ -1221,6 +1224,8 @@ def _cmd_notify_list(args: argparse.Namespace) -> int:
             "" if ctype == "dm" else f"  chat_type={ctype}",
             f"  user_id_alt={s['user_id_alt']}" if s.get("user_id_alt") else "",
             "" if dmode == "notify" else f"  mode={dmode}",
+            f"  report_delivery={json.dumps(s['delivery_metadata']['report_delivery'], sort_keys=True)}"
+            if "report_delivery" in (s.get("delivery_metadata") or {}) else "",
         ))
         print(f"  {s['task_id']:10s}  {s['platform']}:{s['chat_id']}{thr}  (since event {s['last_event_id']}){extras}")
     return 0

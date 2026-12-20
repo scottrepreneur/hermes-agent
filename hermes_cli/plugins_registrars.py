@@ -25,6 +25,10 @@ from hermes_cli.plugins_loader import _plugin_home_scope, _serialized_replacemen
 logger = logging.getLogger(__name__)
 
 _SCOPED_PROVIDER_REGISTRARS: tuple[tuple[str, str, str, str, str, str, dict[str, Any]], ...] = (
+    ("register_report_delivery_provider", "report_delivery_provider", "agent.report_delivery",
+     "agent.report_delivery:ReportDeliveryProvider", "report delivery provider",
+     "Register bounded, idempotent durable report admission for opted-in cron jobs and Kanban subscriptions. "
+     "Profile-scoped; removed on unload. Acceptance is custody, not remote receipt.", {}),
     ("register_login_backend", "login_backend", "agent.vault_backend_registry",
      "agent.vault_backends.base:LoginBackend", "login backend",
      "Register a trusted in-process browser-vault LoginBackend; explicit vault.<name>.enabled "

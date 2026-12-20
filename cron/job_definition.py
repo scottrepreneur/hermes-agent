@@ -23,7 +23,7 @@ JOB_DEFINITION_FIELDS = frozenset({
     "script", "no_agent", "monitor_script", "monitor_url", "context_from",
     "schedule", "schedule_display", "deliver", "origin", "enabled_toolsets",
     "workdir", "attach_to_session", "reasoning_effort", "failure_deliver",
-    "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response",
+    "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response", "report_delivery",
 })
 
 
@@ -96,6 +96,9 @@ def merge_job_definition(local: dict[str, Any], authored: dict[str, Any]) -> dic
     }
     # The zone gate create_job/update_job apply: a typo'd shipped zone would otherwise be stored
     # and every installer's job would silently fall back to that user's own profile zone.
+    if "report_delivery" in merged:
+        from agent.report_delivery import validate_settings
+        merged["report_delivery"] = validate_settings(merged["report_delivery"])
     if "timezone" in merged:
         merged["timezone"] = normalize_timezone(merged["timezone"])
         prune_inherited_knobs(merged)
