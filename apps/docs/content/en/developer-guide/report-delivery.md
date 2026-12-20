@@ -88,6 +88,14 @@ not automatically pruned: deleting the journal destroys replay evidence.
   rewind without subscriber-drop accounting, and require reconciliation. Error
   text or failure classification alone is never evidence of non-delivery.
   Native defaults without report routing retain historical retry behavior.
+- Standalone `success=True` acknowledges text, not necessarily the whole report.
+  Explicit `delivery_unconfirmed`, `media_delivered=False`, partial/uncertain
+  delivery, and legacy media-loss diagnostics (`Failed to send media ...`,
+  `MEDIA attachments were omitted ...`, or attachments `not delivered`) keep the
+  native lane in `sending` and original cron queue content in reconciliation
+  custody. They never authorize automatic text replay. Informational warnings,
+  including successful long-message file fallback, are not media-loss evidence.
+  New senders should use explicit receipt fields rather than invent warning prose.
 - Opening a continuation thread is a native operation: opted-in jobs key admission
   on the stable configured destination first, and open a thread only after native
   permission. A replacement or replay of a known success opens no native thread.

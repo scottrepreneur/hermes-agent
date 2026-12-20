@@ -1602,10 +1602,8 @@ def _deliver_standalone(
         return
     result, err = _standalone_send(t, content, media_files)
     if isinstance(result, dict):
-        from gateway.platforms._shared import delivery_state
-        t.report_native_state = (delivery_state(result) if result.get("error")
-                                 else "delivered" if result.get("success") is True
-                                 and result.get("delivered") is not False else "uncertain")
+        from cron.scheduler_delivery_standalone import _standalone_report_state
+        t.report_native_state = _standalone_report_state(result)
     partial = False
     if err is None and result and result.get("error"):
         # Not inside an except block — the error comes from the result dict, no traceback.
@@ -1641,8 +1639,10 @@ def _deliver_standalone(
     # success; surface them so a vanished attachment doesn't mark the run ok.
     for _w in (result.get("warnings") if isinstance(result, dict) else None) or []:
         msg = f"delivery warning: {_w} (target {t.where})"
-        logger.error("Job '%s': %s", job["id"], msg)
-        delivery_errors.append(msg)
+        logger.warning("Job '%s': %s", job["id"], msg)
+        from cron.scheduler_delivery_standalone import _attachment_loss_warning
+        if _attachment_loss_warning(_w):
+            delivery_errors.append(msg)
     logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
     record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)  # replies to ANY chunk framed
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.

@@ -388,6 +388,60 @@ def test_native_uncertainty_survives_real_queue_replay(delivery_env, monkeypatch
     assert env.sent == []
 
 
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("receipt", [
+    {"success": True, "message_id": None, "delivery_unconfirmed": "media sent but acknowledgement lost"},
+    {"success": True, "message_id": "text-receipt", "warnings": ["media attachment not delivered"]},
+    {"success": True, "message_id": "text-receipt", "warnings": ["MEDIA attachments were omitted for synthetic"]},
+    {"success": True, "message_id": "text-receipt"},
+    {"success": True, "message_id": "file-receipt", "warnings": ["Message was longer than the split cap; sent it as a file"]},
+    {"success": True, "message_id": "text-receipt", "warnings": ["Failed to send media /synthetic/report.pdf: upload failed"]},
+    {"success": True, "message_id": "text-receipt", "media_delivered": False},
+    {"success": True, "message_id": "text-receipt", "delivery": "partial"},
+    {"success": True, "message_id": "text-receipt", "warnings": ["informational transport notice"]},
+])
+def test_standalone_whole_report_receipt_controls_real_queue(delivery_env, monkeypatch, direct, receipt):
+    env = delivery_env
+    env.provider.action = "continue"
+    accepts = []
+    async def send(*args, **kwargs):
+        accepts.append(args)
+        return receipt
+    monkeypatch.setattr("gateway.outbound.send._send_to_platform", send)
+    value = job()
+    attachment = env.home / "report.pdf"
+    attachment.write_bytes(b"original attachment bytes")
+    content = f"Original report for reconciliation\nMEDIA:{attachment}"
+    incomplete = (bool(receipt.get("delivery_unconfirmed")) or receipt.get("media_delivered") is False
+                  or receipt.get("delivery") == "partial" or any(
+                      "not delivered" in w or "omitted" in w or "Failed to send media" in w
+                      for w in receipt.get("warnings", [])))
+    key = "report:execution-1:result" if direct else "execution-1"
+    if direct:
+        _deliver_result(value, content)
+    else:
+        delivery_queue.enqueue(key, value, content)
+        assert scheduler.drain_delivery_queue({}, None) == 1
+    if incomplete:
+        for attempt in range(2):
+            row = delivery_queue.get_status(key)
+            assert row and row["status"] == "pending" and row["content"] == content
+            assert lanes(env)[0][1] == "sending"
+            with sqlite3.connect(delivery_queue.queue_path()) as conn:
+                conn.execute("UPDATE deliveries SET report_retry_after=0")
+            reports._reset_for_tests()
+            reports.register_provider(env.provider, scope=str(env.home))
+            assert scheduler.drain_delivery_queue({}, None) == 1
+        assert len(accepts) == 1  # text may already be visible; reconciliation is not replay
+    else:
+        assert lanes(env)[0][1] == "sent"
+        if not direct:
+            assert delivery_queue.get_status(key)["status"] == "delivered"
+        else:
+            assert delivery_queue.get_status(key) is None
+        assert len(accepts) == 1
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_actual_live_failure_never_falls_back_or_replays(delivery_env, transport_loop, monkeypatch, partial):
     from gateway.platforms.base import SendResult
