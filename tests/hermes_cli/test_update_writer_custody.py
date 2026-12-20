@@ -225,6 +225,70 @@ def test_partial_stop_retains_only_successful_stop_custody(restart_probe, monkey
     assert state.order == []  # no gateway restart over a failed stop
 
 
+@pytest.mark.parametrize("point", ["probe", "between-stops", "after-stop"])
+@pytest.mark.parametrize("recover", [False, True])
+def test_interrupt_recovers_incremental_stop_custody(restart_probe, monkeypatch, tmp_path, point, recover):
+    import hermes_cli.main_dashboard as dashboard
+    state = restart_probe
+    records = [writers.WriterRecord("serve", "default", pid, home=str(tmp_path), create_time=123.5,
+                                    unit=f"synthetic-{pid}.service", cgroup=f"/system.slice/synthetic-{pid}.service",
+                                    detail={"argv": ["hermes", "serve", "--port", str(port)]})
+               for pid, port in [(901, 9123), (902, 9124)]]
+    state.live.extend(records)
+    original_stop = writers._kill_writer
+    def interrupting_stop(writer):
+        if point == "between-stops" and writer == records[1]:
+            raise KeyboardInterrupt("synthetic between stops")
+        result = original_stop(writer)
+        if point == "after-stop" and writer == records[1]:
+            raise KeyboardInterrupt("synthetic stop acknowledgement lost")
+        return result
+    def probe(*a, **k):
+        raise KeyboardInterrupt("synthetic quiesce interrupt")
+    monkeypatch.setattr(writers, "_kill_writer", interrupting_stop)
+    monkeypatch.setattr(writers, "_pid_alive_matches", lambda pid, birth: any(w.pid == pid for w in state.live))
+    monkeypatch.setattr(writers, "wait_for_quiesce", probe)
+    attempts = []
+    def restart(unit, cgroup):
+        attempts.append(unit)
+        return recover
+    monkeypatch.setattr(dashboard, "_try_restart_systemd_service", restart)
+    with pytest.raises(KeyboardInterrupt, match="synthetic"):
+        fleet._restart_gateway_fleet_after_update(SimpleNamespace(runtimes=[]), gateway_mode=False)
+    stopped = records[:1] if point == "between-stops" else records
+    assert state.stopped == stopped
+    assert attempts == [w.unit for w in stopped]
+    custody = state.receipt.data["writer_quiesce"]
+    assert [w["pid"] for w in custody["stopped_writers"]] == [w.pid for w in stopped]
+    assert [w["pid"] for w in custody["unrecovered_writers"]] == ([] if recover else [w.pid for w in stopped])
+    assert state.stamps == []
+    assert "gateway" not in state.order
+    if not recover:
+        assert state.receipts[-1]["incomplete"]
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_interrupt_during_probe_restores_manual_backend(restart_probe, monkeypatch, tmp_path, recover):
+    import hermes_cli.main_dashboard as dashboard
+    state = restart_probe
+    record = writers.WriterRecord("serve", "default", 901, home=str(tmp_path),
+                                  detail={"argv": ["hermes", "serve", "--port", "9123"]})
+    state.live.append(record)
+    def probe(*a, **k):
+        raise KeyboardInterrupt("synthetic manual probe")
+    attempts = []
+    def respawn(commands):
+        attempts.extend(commands)
+        return [] if recover else commands
+    monkeypatch.setattr(writers, "wait_for_quiesce", probe)
+    monkeypatch.setattr(dashboard, "_respawn_dashboard_processes", respawn)
+    with pytest.raises(KeyboardInterrupt, match="synthetic manual"):
+        fleet._restart_gateway_fleet_after_update(SimpleNamespace(runtimes=[]), gateway_mode=False)
+    assert attempts == [record.detail["argv"]]
+    assert len(state.receipt.data["writer_quiesce"]["unrecovered_writers"]) == (0 if recover else 1)
+    assert state.stamps == []
+
+
 def test_registry_snapshots_exact_launch_tokens_and_home(monkeypatch, tmp_path):
     import hermes_cli.gateway as gateway
     import hermes_cli.process_identity as identity
