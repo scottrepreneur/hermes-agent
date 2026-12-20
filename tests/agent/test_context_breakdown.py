@@ -93,6 +93,58 @@ def test_empty_transcript_still_reports_the_conversation_category():
     assert "mcp" not in categories
     assert "skills" not in categories
 
+
+def _route_agent(parts, **route):
+    """Agent double carrying explicit route facts (api_mode/provider/model/base_url)."""
+    agent, _ = _make_agent()
+    agent.api_mode = route.get("api_mode", "chat_completions")
+    agent.provider = route.get("provider", "custom")
+    agent.model = route.get("model", "qwen3.8-27b.gguf")
+    agent.base_url = route.get("base_url", "https://llama.local/v1")
+    return agent
+
+
+def test_conversation_category_matches_wire_truth_for_route():
+    """The Conversation estimate must charge stale thinking exactly when the shared
+    wire-truth predicate says the route replays it — the breakdown must never drift
+    from the estimator's own gate. (History: this test originally asserted a local
+    llama.cpp strip route ships without stale reasoning_content; upstream's
+    ``reasoning_replay_route`` now classifies every ``chat_completions`` route as
+    carrying ``reasoning_content``, so the route-specific expectation is gone —
+    what must hold is breakdown == estimator under the same predicate.)"""
+    from agent.turn_context import _agent_stale_thinking_on_wire
+    from agent.model_metadata import estimate_messages_tokens_rough
+
+    thinking = " deliberating " * 400
+    history = [
+        {"role": "user", "content": "solve it"},
+        {"role": "assistant", "content": "answer one", "reasoning_content": thinking},
+        {"role": "user", "content": "again"},
+        {"role": "assistant", "content": "answer two", "reasoning_content": thinking},
+    ]
+    _, parts = _make_agent()
+
+    strip_agent = _route_agent(parts, provider="custom", model="qwen3.8-27b.gguf")
+    with patch("agent.system_prompt.build_system_prompt_parts", return_value=parts):
+        strip_data = compute_session_context_breakdown(strip_agent, history)
+
+    echo_agent = _route_agent(parts, provider="deepseek", model="deepseek-v4-pro")
+    with patch("agent.system_prompt.build_system_prompt_parts", return_value=parts):
+        echo_data = compute_session_context_breakdown(echo_agent, history)
+
+    def _conversation(data):
+        return next(c["tokens"] for c in data["categories"] if c["id"] == "conversation")
+
+    # The breakdown's Conversation category must equal the rough estimate under the
+    # SAME charge decision the shared predicate makes for that route — whatever the
+    # classifier currently answers, panel and estimator cannot disagree.
+    assert _conversation(strip_data) == estimate_messages_tokens_rough(
+        history, charge_stale_thinking=_agent_stale_thinking_on_wire(strip_agent))
+    assert _conversation(echo_data) == estimate_messages_tokens_rough(
+        history, charge_stale_thinking=_agent_stale_thinking_on_wire(echo_agent))
+
+
+
 # ── /context renderers (pure functions over the payload) ────────────────────
 
 from agent.context_breakdown import (

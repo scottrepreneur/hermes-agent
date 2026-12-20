@@ -151,7 +151,8 @@ def context_usage_fields(compressor: Any) -> dict[str, Any]:
 
 
 def _categories(system_prompt: str, skills: str, tools: Sequence[dict], messages: list[dict],
-                *, replay: Optional[NativeReplayRoute], rules: str = "", memory: str = "") -> dict[str, Any]:
+                *, replay: Optional[NativeReplayRoute], rules: str = "", memory: str = "",
+                charge_stale_thinking: bool = True) -> dict[str, Any]:
     """The category list in display order and its estimated total."""
     from agent.codex_responses_adapter import native_responses_replay_items
     from agent.model_metadata import estimate_messages_tokens_rough
@@ -171,7 +172,7 @@ def _categories(system_prompt: str, skills: str, tools: Sequence[dict], messages
         "mcp": _json_tokens(mcp_tools),
         "subagent_definitions": _json_tokens(subagent_tools),
         "memory": _chars_to_tokens(memory),
-        "conversation": estimate_messages_tokens_rough(messages),
+        "conversation": estimate_messages_tokens_rough(messages, charge_stale_thinking=charge_stale_thinking),
     }
     return {
         "categories": [
@@ -207,6 +208,7 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
 def live_context_breakdown(agent: Any, messages: list[dict], *, replay: Optional[NativeReplayRoute]) -> dict[str, Any]:
     """Measure the live prompt with the replay decision used to key this snapshot."""
     from agent.prompt_cache_clock import cache_window_payload
+    from agent.turn_context import _agent_stale_thinking_on_wire
     from agent.usage_anchor import anchored_reading
     from agent.system_prompt import build_system_prompt_parts
 
@@ -217,9 +219,14 @@ def live_context_breakdown(agent: Any, messages: list[dict], *, replay: Optional
     system_prompt_text = _join(
         _strip_blocks(stable, skills_index), _strip_blocks(parts.get("volatile", "") or "", memory_block, user_block)
     )
+    # Route-aware stale-thinking charge, mirroring turn_request_assembly: on non-echo
+    # routes stale reasoning_content never ships, so counting it inflates the
+    # Conversation category by multiples on reasoning-heavy sessions (the panel can
+    # read >100% while the real prompt is at a third of the window).
     breakdown = _categories(system_prompt_text, skills_index, list(getattr(agent, "tools", None) or []), messages,
                             replay=replay, rules=parts.get("context", "") or "",
-                            memory=_join(memory_block, user_block))
+                            memory=_join(memory_block, user_block),
+                            charge_stale_thinking=_agent_stale_thinking_on_wire(agent))
     estimated_total = breakdown["estimated_total"]
 
     comp = getattr(agent, "context_compressor", None)
