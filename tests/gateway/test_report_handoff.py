@@ -78,6 +78,25 @@ def test_excerpt_bounded_and_symlink_escape_denied(tmp_path):
     assert details and len(summary.text) <= 1512
 
 
+def test_authorized_current_report_after_historical_rows(tmp_path):
+    path = tmp_path / "report.md"
+    path.write_text("## Summary\nCurrent report")
+    rows = [SimpleNamespace(id=i + 1, filename=f"old-{i}.md",
+                            stored_path=str(tmp_path / f"old-{i}.md"), size=1, created_at=i)
+            for i in range(25)]
+    rows.append(SimpleNamespace(id=26, filename=path.name, stored_path=str(path),
+                                size=path.stat().st_size, created_at=26))
+    newer = tmp_path / "review.md"
+    newer.write_text("## Summary\nNewest authorized report")
+    rows.append(SimpleNamespace(id=27, filename=newer.name, stored_path=str(newer),
+                                size=newer.stat().st_size, created_at=27))
+    details, summary = prepare_handoff([str(path), str(newer)], rows, tmp_path)
+    assert {d["id"] for d in details.values()} == {26, 27}
+    assert summary.name == newer.name
+    assert summary.text == "Newest authorized report"
+    assert len(details) <= 20
+
+
 def test_defaults_keep_legacy_journal_payload_and_reconstruction():
     envelope = reports.make_envelope("cron", "id", {"chat_id": "test"}, "Result")
     encoded = reports._payload(envelope)
