@@ -96,6 +96,9 @@ def validate_settings(value):
     mode, provider, options = value["mode"], value["provider"], value["options"]
     if mode not in ("default", "copy", "replace") or not isinstance(options, dict):
         raise ValueError("invalid report delivery mode/options")
+    exclusive = options.get("exclusive", False)
+    if type(exclusive) is not bool or (exclusive and mode != "replace"):
+        raise ValueError("exclusive must be boolean and requires replace delivery")
     if not isinstance(provider, str) or (
         mode != "default" and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", provider)
     ):
@@ -204,34 +207,37 @@ def _envelope(payload):
     return ReportEnvelope(**data)
 
 
+def _sibling_lane(conn, key, predicate):
+    return conn.execute(f"""SELECT 1 FROM lanes AS sibling JOIN lanes AS current
+        ON sibling.key <> current.key
+        AND json_extract(sibling.payload, '$.producer') = json_extract(current.payload, '$.producer')
+        AND json_extract(sibling.payload, '$.event_id') = json_extract(current.payload, '$.event_id')
+        WHERE current.key = ? AND ({predicate}) LIMIT 1""", (key,)).fetchone()
+
+
 def _attempt(home, key, payload, settings):
-    # Exact-slot lookup deliberately has no global/other-profile fallback.
     provider = _registry.snapshot_registration(settings["provider"], scope=home)
     envelope = _envelope(payload)
-    if dict(envelope.target).get('transport') == 'exclusive':
+    exclusive = settings["options"].get("exclusive", False)
+    if exclusive:
         if provider is None:
-            return Admission('retry')
+            return Admission("retry")
         with _db(home) as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            # A legacy native lane may already have sent this occurrence under
-            # the previous target. Never replace a possible prior delivery.
-            prior = conn.execute("SELECT 1 FROM lanes WHERE key<>? AND native IN ('sending','sent') AND json_extract(payload,'$.producer')=? AND json_extract(payload,'$.event_id')=? LIMIT 1", (key, envelope.producer, envelope.event_id)).fetchone()
-            claimed = not prior and conn.execute("UPDATE lanes SET alternate='reconcile' WHERE key=? AND alternate='pending'", (key,)).rowcount == 1
-        if not claimed:
-            return Admission('retry')
-        answer = _bounded(provider, envelope, settings['options'])
-        if answer.action != 'accepted' or not answer.external_key:
-            return Admission('retry')  # ambiguous/refused: keep immutable custody for reconciliation
-        with _db(home) as conn:
-            conn.execute("UPDATE lanes SET alternate='accepted', external_key=? WHERE key=? AND alternate='reconcile'", (answer.external_key, key))
-        return answer
+            conn.execute("BEGIN IMMEDIATE")
+            if _sibling_lane(conn, key, """sibling.native IN ('sending','sent')
+                OR sibling.alternate = 'reconcile'
+                OR (sibling.alternate = 'accepted' AND sibling.external_key <> ''
+                    AND json_extract(sibling.settings, '$.mode') = 'replace')"""):
+                return Admission("retry")
+            if not conn.execute("UPDATE lanes SET alternate='reconcile' WHERE key=? AND alternate='pending' AND native='pending'", (key,)).rowcount:
+                return Admission("retry")
     answer = _bounded(provider, envelope, settings["options"])
+    if exclusive and (answer.action != "accepted" or not answer.external_key):
+        return Admission("retry")
     if answer.action != "retry":
         with _db(home) as conn:
-            conn.execute(
-                "UPDATE lanes SET alternate=?, external_key=? WHERE key=? AND alternate='pending'",
-                (answer.action, answer.external_key, key),
-            )
+            conn.execute("UPDATE lanes SET alternate=?, external_key=? WHERE key=? AND alternate=?",
+                         (answer.action, answer.external_key, key, "reconcile" if exclusive else "pending"))
     return answer
 
 
@@ -263,6 +269,10 @@ def prepare(settings, envelope: ReportEnvelope) -> Ticket:
                 "INSERT OR IGNORE INTO lanes(key,payload,settings) VALUES (?,?,?)",
                 (key, payload, config),
             )
+            if settings["options"].get("exclusive"):
+                legacy = {**settings, "options": {k: v for k, v in settings["options"].items() if k != "exclusive"}}
+                conn.execute("UPDATE lanes SET settings=? WHERE key=? AND payload=? AND settings=? AND native='pending' AND (alternate<>'accepted' OR external_key<>'')",
+                             (config, key, payload, json.dumps(legacy, sort_keys=True)))
             row = conn.execute(
                 "SELECT payload,settings,alternate FROM lanes WHERE key=?", (key,)
             ).fetchone()
@@ -278,7 +288,7 @@ def prepare(settings, envelope: ReportEnvelope) -> Ticket:
             alternate = _attempt(home, key, payload, settings).action
         action = (
             "native"
-            if settings["mode"] == "copy" or alternate == "continue"
+            if settings["mode"] == "copy" or (alternate == "continue" and not settings["options"].get("exclusive"))
             else "accepted"
             if alternate == "accepted"
             else "retry"
@@ -294,12 +304,14 @@ def start_native(ticket: Ticket) -> bool:
         return True
     with _db(ticket.home) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        state = conn.execute(
-            "SELECT native FROM lanes WHERE key=?", (ticket.key,)
-        ).fetchone()[0]
+        state, exclusive = conn.execute(
+            "SELECT native, json_extract(settings, '$.options.exclusive') FROM lanes WHERE key=?",
+            (ticket.key,),
+        ).fetchone()
         if state == "sent":
             return False
-        if state != "pending":
+        if exclusive or state != "pending" or _sibling_lane(conn, ticket.key, """sibling.alternate = 'reconcile'
+            OR (sibling.alternate = 'accepted' AND json_extract(sibling.settings, '$.options.exclusive') = 1)"""):
             raise ReportDeliveryRetry(
                 "Native report delivery outcome uncertain; reconciliation required"
             )

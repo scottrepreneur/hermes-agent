@@ -1858,26 +1858,10 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
     return bool(cron_cfg.get("wrap_response", True))
 
 
-def _exclusive_build_result(job, content, source, for_failure):
-    # This is a logical custody destination, never a messaging adapter. Do not
-    # resolve deliver/failure_deliver, mirror, open a thread, or claim a native lane.
-    from gateway.platforms.base import BasePlatformAdapter
-    media, text = BasePlatformAdapter.extract_media(content)
-    if media:
-        job['_report_delivery_retry'] = True
-        job['_delivery_reached_none'] = True
-        return 'Build admission refused: attachment custody not established; reconcile source output'
-    job['report_delivery'] = {'mode': 'replace', 'provider': 'wallabag',
-                              'options': {'source': source, 'job_id': job['id']}}
-    target = {'platform': 'report-provider', 'chat_id': 'wallabag', 'transport': 'exclusive'}
-    errors = []
-    ticket = _report_delivery_ticket(job, target, _redact_cron_payload(text, 'delivery content'),
-                                     [], for_failure, errors, [])
-    job['_delivery_reached_none'] = ticket.action != 'accepted'
-    if ticket.action == 'accepted':
-        return None
-    job['_report_delivery_retry'] = True
-    return '; '.join(errors) or 'Exclusive Build report not acknowledged'
+def _exclusive_build_result(job, source):
+    job["report_delivery"] = {"mode": "replace", "provider": "wallabag",
+                              "options": {"exclusive": True, "source": source, "job_id": job["id"]}}
+    return {"platform": "report-provider", "chat_id": "wallabag", "transport": "exclusive"}
 
 
 def _deliver_result(
@@ -1895,8 +1879,22 @@ def _deliver_result(
     skipped: list = []
     from cron.local_build_owners import lookup
     exclusive_source = lookup(job.get("id"))
-    if exclusive_source is not None:
-        return _exclusive_build_result(job, content, exclusive_source, for_failure)
+    settings = job.get("report_delivery") or {}
+    if exclusive_source is not None or (isinstance(settings.get("options"), dict)
+                                        and settings["options"].get("exclusive") is True):
+        from gateway.platforms.base import BasePlatformAdapter
+        target = (_exclusive_build_result(job, exclusive_source) if exclusive_source is not None
+                  else {"platform": "report-provider", "chat_id": job["id"]})
+        media, text = BasePlatformAdapter.extract_media(content)
+        errors, unverified = [], []
+        ticket = _report_delivery_ticket(job, target, _redact_cron_payload(text, "delivery content"),
+                                         media, for_failure, errors, unverified)
+        job["_delivery_reached_none"] = ticket.action != "accepted"
+        _retain_report_retry(job, content, for_failure, errors, unverified)
+        if ticket.action == "accepted":
+            return None
+        job["_report_delivery_retry"] = True
+        return "; ".join(errors) or "Exclusive report custody not acknowledged"
     targets = _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped)
     if not targets:
         job["_delivery_reached_none"] = (

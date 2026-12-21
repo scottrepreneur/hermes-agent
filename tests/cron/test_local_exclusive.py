@@ -4,12 +4,15 @@ import pytest
 from cron import local_build_owners as owners, scheduler_delivery as sd
 from agent import report_delivery as rd
 
-@pytest.mark.parametrize('answer', ['accepted', 'continue', 'retry', 'disabled', 'exception'])
-def test_exclusive(tmp_path, monkeypatch, answer):
+@pytest.mark.parametrize('answer', ['accepted', 'continue', 'retry', 'disabled', 'exception', 'no-key'])
+@pytest.mark.parametrize('legacy', [True, False])
+def test_exclusive(tmp_path, monkeypatch, answer, legacy):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     j = {'id':'fixture','deliver':'telegram:one','failure_deliver':'telegram:alt','execution_id':'run'}
     key = hashlib.sha256((str(tmp_path)+'\0fixture').encode()).hexdigest()
-    monkeypatch.setattr(owners,'OWNERS',{key:'fixture'})
+    monkeypatch.setattr(owners, 'OWNERS', {key: 'fixture'} if legacy else {})
+    if not legacy:
+        j['report_delivery'] = {'mode': 'replace', 'provider': 'wallabag', 'options': {'exclusive': True}}
     native = Mock(side_effect=AssertionError('native resolution'))
     monkeypatch.setattr(sd,'_resolve_delivery_targets',native)
     class Provider(rd.ReportDeliveryProvider):
@@ -17,7 +20,9 @@ def test_exclusive(tmp_path, monkeypatch, answer):
         calls=0
         def admit(self,envelope,options):
             self.calls+=1
-            assert dict(envelope.target)['chat_id']=='wallabag'
+            assert options['exclusive'] is True
+            assert dict(envelope.target)['chat_id'] == ('wallabag' if legacy else j['id'])
+            if answer == 'no-key': return rd.Admission('accepted')
             if answer=='exception': raise TimeoutError()
             return rd.Admission(answer,'local-custody')
     p=Provider()
