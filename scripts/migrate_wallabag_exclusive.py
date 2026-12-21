@@ -85,31 +85,54 @@ def migrate_jobs(path: Path, apply: bool) -> list[str]:
 
 
 def migrate_config(path: Path, apply: bool) -> list[str]:
-    import yaml
+    """Surgical line edit, not a YAML round-trip.
 
-    raw = path.read_text()
-    data = yaml.safe_load(raw)
-    entry = data["plugins"]["entries"]["wallabag-delivery"]
-    settings = entry["settings"]
-    changed = []
-    for section in ("provider_rules", "legacy_bindings"):
-        rows = settings.get(section, [])
-        for row in rows:
-            if not is_legacy(row):
-                changed.append(f"SKIP {section}: unexpected target {row.get('target')!r}")
+    Re-dumping a 1400-line config to change eight dicts reflows the whole file
+    (quoting, block style, ordering). This edits only the two fields that must
+    change and leaves every other byte untouched.
+    """
+    lines = path.read_text().splitlines(keepends=True)
+    changed: list[str] = []
+    # Each target block is followed (within a few lines) by its job_id.
+    block_start = None
+    job_seen: dict[int, str] = {}
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == "target:":
+            block_start = i
+            job_seen = {}
+            continue
+        if block_start is not None and stripped.startswith("chat_id:"):
+            job_seen["chat"] = i
+        if block_start is not None and stripped.startswith("transport:"):
+            job_seen["transport"] = i
+        if block_start is not None and stripped.startswith("job_id:"):
+            jid = stripped.split(":", 1)[1].strip().strip("'\"")
+            if jid not in JOBS:
+                changed.append(f"SKIP target above job {jid}: not one of the four ops jobs")
+                block_start = None
                 continue
-            # legacy_bindings carry a job_id; provider_rules carry a job_id too.
-            jid = row.get("job_id")
-            if not jid:
-                changed.append(f"SKIP {section}: no job_id to derive a target from")
+            if "chat" not in job_seen or "transport" not in job_seen:
+                changed.append(f"SKIP job {jid}: target block missing chat_id/transport")
+                block_start = None
                 continue
-            row["target"] = new_target(jid)
-            changed.append(f"RETARGET {section}: job {jid} -> chat_id={jid}")
+            lines[job_seen["chat"]] = _set_field(lines[job_seen["chat"]], "chat_id", jid)
+            lines[job_seen["transport"]] = _set_field(lines[job_seen["transport"]], "transport", "")
+            changed.append(f"RETARGET job {jid}: chat_id={jid}, transport=''" )
+            block_start = None
     if apply:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         shutil.copy2(path, path.with_suffix(f".yaml.pre-moveb-{stamp}"))
-        path.write_text(yaml.safe_dump(data, sort_keys=False))
+        path.write_text("".join(lines))
     return changed
+
+
+def _set_field(line: str, key: str, value: str) -> str:
+    """Rewrite one `key: value` line, preserving its indent and line ending."""
+    indent = line[: len(line) - len(line.lstrip())]
+    ending = "\n" if line.endswith("\n") else ""
+    rendered = "''" if value == "" else value
+    return f"{indent}{key}: {rendered}{ending}"
 
 
 def main() -> int:
