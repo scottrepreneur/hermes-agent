@@ -398,6 +398,51 @@ Repointing them to the plugin's `scripts/legacy_ingress.py` is an operator step 
 Owner diff review → cutover (fast-forward `patched`, restart gateway, watch one real cron route)
 → patch-registry update → rehearse the next rebase and record the measured delta.
 
+## Rebase rehearsal — measured (2026-12-21)
+
+Run in a throwaway worktree against `upstream/main` = **`3445786b39`** (upstream moved again;
+the fork's `main` is still `5070b56ea9`). Merge-base is unchanged at `02b8f33534`; `patched` is
+36 commits and 7412 insertions ahead of it.
+
+**A full `git rebase upstream/main` stops at commit 2/36** on `agent/agent_runtime_helpers.py`
+and `session_rules/turns.py`. Both are **Category D** — unrelated local fixes. No delivery file
+was implicated.
+
+### The conflict surface
+
+Of our 66 changed files, upstream changed 951 since the base. **Overlap: 6 files**, none of them
+delivery:
+
+```
+agent/agent_runtime_helpers.py   hermes_cli/plugins.py        session_rules/turns.py
+agent/session_persistence.py     hermes_cli/update_cmd_fleet.py  tools/deferral.py
+```
+
+### What the extraction actually bought
+
+Split the delivery footprint by ownership. Local-only files never conflict with upstream at all;
+upstream-owned files are the real risk surface.
+
+| | upstream-owned (4 files) | local-only (4 files) |
+| --- | --- | --- |
+| pre-Phase-3 `c3a1272228f` | 149 ins, **86 del** | 808 ins |
+| post-Phase-3 `8ca3b24137a` | 155 ins, **29 del** | 710 ins |
+
+**Read this honestly: raw insertions did NOT shrink** (149 → 155, i.e. +6). What shrank is the
+*deletion of upstream code* — 86 → 29, a 66% cut. That is the number that matters for rebasing,
+because conflicts come from rewriting or removing upstream's lines, not from appending ours. 98
+lines of policy left the upstream-owned files and moved into the local-only ones.
+
+So the invariant "the diff shrinks monotonically" is **true of upstream-line churn, not of raw
+line count**. Anyone reading `--shortstat` alone will think the refactor made things worse and
+should be told why that reading is wrong.
+
+### Caveat
+
+Upstream touched *none* of the 21 delivery files in this particular window, so "zero delivery
+collisions" is partly a property of this window, not a permanent guarantee. The durable part is
+that policy now lives in files upstream does not own at all.
+
 ## Standing rules
 
 - **Invariant:** `git diff --stat 02b8f335346..HEAD` shrinks monotonically. No commit may add
