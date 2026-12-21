@@ -86,40 +86,108 @@ Diff vs the plan base `02b8f335346`: **6,737 insertions / 206 deletions** (was 7
 start). Note ~76% of that is Category D (unrelated local fixes; `hermes_cli/writer_quiesce.py`
 alone is 599 lines). Judge progress on the cron/gateway/agent slice, not the headline number.
 
-## What remains: D5.2 — the exclusive-custody generalization
+## What remains: D5.2 steps 4–6 — the owner-gated migration
 
-The four ops jobs lack `report_delivery` settings: `8b552c559662` (Paperless, topic 3),
-`a94c7cf8cbf7` (pi.hole, topic 107), `c88172d74b6b` (session sweep, topic 1) and
-`42c2c7f799f0` (Docker hygiene, topic 107), all under `telegram:-1003777905790`.
-The profile-bound `local_build_owners.lookup()` gate still assigns their custody through
-`_exclusive_build_result()`. All four provider rules and four legacy bindings match this tuple:
-`{"platform":"report-provider","chat_id":"wallabag","thread_id":"","scope_id":"","user_id":"","user_id_alt":"","transport":"exclusive"}`.
-Keep the owner gate and tuple until the owner migrates both data files together. Without the
-coordinated migration the jobs can resume native Telegram delivery.
+Steps 1–3 (the code) are **done**; see below. What remains is the live data migration and the
+deleteries that depend on it. **These are the owner's to run.** Do not edit
+`~/.hermes/config.yaml` or `~/.hermes/cron/jobs.json` without explicit sign-off.
 
-The plugin already reads the `exclusive_control` marker directory. The production
-`report_delivery/lanes.db` did not exist when checked on 2026-12-21. The historical
-synthetic-target rows are fixtures, including eight accepted rows in
-`~/.hermes/cache/scratch/tmpmvac6l7g/report_delivery/lanes.db`. Keep F7 as a format guarantee.
+### Why the migration is a prerequisite, not a cleanup
 
-### D5.2 steps 1–3 complete
+The ADR (D3) describes exclusive custody as a code change plus a byte-compatibility constraint.
+Executing it surfaced **two live data migrations the plan does not account for**. Land the code
+without them and behavior changes *silently* — no error, just wrong delivery.
 
-Hermes validates `options.exclusive: true` for replace delivery, skips native resolution,
-and claims custody per profile, producer and event. The existing owner lookup still uses
-the legacy tuple. An explicitly configured exclusive cron job uses `platform: report-provider`,
-`chat_id: <job_id>`, and empty remaining target fields. Lane keys and payload serialization
-are unchanged. Plugin commit `f6fff3b` enforces exclusive rules, control markers, legacy
-bindings and attachment refusal while preserving the historical outbox owner record.
-Use that plugin revision with the new Hermes code. Linux verification passed 308 Hermes
-tests and 28 plugin tests via `scripts/run_tests.sh`.
+#### (a) The 4 ops jobs carry NO `report_delivery` settings today
 
-### Owner gate and remaining sequence
+Verified in `~/.hermes/cron/jobs.json` (re-checked 2026-12-21, still `None`):
 
-4. With explicit owner sign-off, migrate the eight plugin entries in `~/.hermes/config.yaml`
-   and four jobs in `~/.hermes/cron/jobs.json` together.
-5. Then delete `_exclusive_build_result()`, `cron/local_build_owners.py`, and the scheduler
-   import. Steps 4 and 5 must not be separated by a deploy.
-6. Write fixtures F7/F8/F9 (D6) and clean up the vestigial monkeypatch.
+| job id | name | deliver | report_delivery |
+| --- | --- | --- | --- |
+| `8b552c559662` | Paperless Inbox Refinement | `telegram:-1003777905790:3` | **None** |
+| `a94c7cf8cbf7` | pi.hole Monthly Safeguarded Update | `telegram:-1003777905790:107` | **None** |
+| `c88172d74b6b` | Session artifact sweep (daily) | `telegram:-1003777905790:1` | **None** |
+| `42c2c7f799f0` | Docker Image Hygiene (s2h.home) | `telegram:-1003777905790:107` | **None** |
+
+Their exclusivity is **entirely synthesized at runtime** by `_exclusive_build_result()` plus
+`local_build_owners.lookup()` (a sha256(home+job_id) allowlist, `cron/local_build_owners.py`,
+13 lines). D3's "the 4 ops jobs become pure data" is a **live jobs.json migration**.
+
+**Hazard:** delete the `lookup()` gate and `_exclusive_build_result()` *before* these records
+carry settings and all four jobs fall through to plain native Telegram delivery — messaging the
+chat again instead of taking durable custody. Silent; visible only as "why is this posting to
+Telegram again".
+
+#### (b) The plugin's rules and bindings are keyed on the target D3 deletes
+
+`~/.hermes/config.yaml` → `plugins.entries.wallabag-delivery.settings` holds 4 `provider_rules`
+and 4 `legacy_bindings`, **every one** keyed on:
+```json
+{"platform": "report-provider", "chat_id": "wallabag", "thread_id": "",
+ "scope_id": "", "user_id": "", "user_id_alt": "", "transport": "exclusive"}
+```
+`provider.py` matches on **exact** target equality (`rule["target"] == target`; `provider_payload`
+requires `matches == [expected]`). D3 kills exactly this tuple and the magic `transport` string.
+
+**Hazard:** once core stops emitting it, all 8 entries stop matching, `admit()` falls through to
+`Admission(action="continue")`, and native delivery resumes for every exclusive job — no error
+anywhere. Migrate the config in the same cutover as the code.
+
+Also `exclusive_control: /home/scoot/.config/build-wallabag/routes` — the control-marker
+directory. `provider.py` already reads `settings['exclusive_control']`, so that half is done.
+
+#### (c) The lanes.db constraint is about fixtures, not live custody
+
+D3 calls lane-key/`_payload()` byte-compatibility **hard** so "existing lanes.db rows remain
+replayable". Verified: **there is no production `lanes.db`.** `~/.hermes/report_delivery/` does
+not exist. The only ones are `~/.hermes/cache/scratch/tmpmvac6l7g/report_delivery/lanes.db`
+(8 rows, `alternate='accepted'`/`native='pending'`, synthetic `*:fixture:*` ids) and three
+fixture copies under `~/.hermes/profiles/coder/cache/scratch/diag-sandbox-r3/proof/roots/`.
+
+So there is no live custody to migrate — the risk is lower than the ADR implies. **Write F7
+anyway**: the constraint is still correct as a format guarantee, and those scratch rows are the
+only concrete examples of the old shape. "No production data" is not a reason to skip the fixture.
+
+### Steps 1–3 are complete (`80618d74ed` + plugin `f6fff3b`)
+
+- `validate_settings` rejects non-bool `exclusive`, and `exclusive` with any mode other than
+  `replace`.
+- The magic `transport == 'exclusive'` branch is **gone** from `_attempt()` — replaced by
+  `settings["options"].get("exclusive")`. That was the B-in-A branch blocking U1.
+- `_sibling_lane()` generalizes the prior-lane guard and is deliberately **broader** than the old
+  inline check: it also blocks on a sibling in `reconcile`, or `accepted` with an empty
+  `external_key` under `replace`.
+- `prepare()` rewrites legacy lane rows to strip `exclusive` from stored settings, so pre-migration
+  rows stay readable. Lane keys and `_payload()` are untouched.
+- Plugin `f6fff3b` derives exclusivity as `options.exclusive OR target.transport == 'exclusive'`,
+  so it works against **both** the old and new core, and enforces rule/mode/platform match,
+  control markers, legacy bindings, and attachment refusal. **It is deployed and live** at
+  `~/.hermes/plugins/wallabag-delivery` (fast-forwarded to `f6fff3b`, 28 tests green).
+
+Note the plugin revision is now *ahead* of the live core: the live checkout is still `patched`
+(old core, still using the legacy tuple), which `f6fff3b` explicitly supports. That pairing is
+intentional and safe — do not "fix" it by reverting the plugin.
+
+### Invariant exception for D5.2
+
+The monotonic-shrink rule does **not** hold for this step, and that is expected rather than a
+regression: code-only insertions vs `02b8f335346` went **6430 → 6463 (+33)**, because the
+mechanism (validation, sibling-lane guard, legacy-row rewrite) costs more than the narrow branch
+it replaces. `agent/report_delivery.py` grew 389 → 401 lines against base.
+
+The shrink resumes at **step 5**, when `_exclusive_build_result()` and `local_build_owners.py`
+are deleted. Judge the invariant across steps 4–6 as a unit, not per commit.
+
+### Remaining sequence
+
+4. **Owner gate.** With explicit sign-off, migrate the eight plugin entries in `~/.hermes/config.yaml`
+   and the four jobs in `~/.hermes/cron/jobs.json` **together**.
+5. Then delete `_exclusive_build_result()` (`cron/scheduler_delivery.py:1861`),
+   `cron/local_build_owners.py`, and the `local_build_owners` import at `scheduler_delivery.py:1896`.
+   **Steps 4 and 5 must not be separated by a deploy.**
+6. Write fixtures F7/F8/F9 (D6) and clean up the vestigial
+   `sys.modules["build_wallabag_ingress"]` monkeypatch at
+   `tests/cron/test_report_delivery_integration.py:116`.
 
 ## Then Phase 4 (nothing written yet)
 
