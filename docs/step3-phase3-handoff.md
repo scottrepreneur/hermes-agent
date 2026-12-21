@@ -6,7 +6,7 @@
 > [step3-inventory.md](step3-inventory.md).
 >
 > **Revised 2026-12-21** after D5.1, D5.3 and the D5.5 glue reduction landed. This brief now
-> covers **only what remains**: D5.2, Phase 4, Phase 5. Read "Done" first so you don't redo it.
+> records completed work and the owner-gated D5.2 cutover, Phase 4 and Phase 5.
 
 ## Where the work is
 
@@ -88,94 +88,38 @@ alone is 599 lines). Judge progress on the cron/gateway/agent slice, not the hea
 
 ## What remains: D5.2 — the exclusive-custody generalization
 
-This is the last Phase 3 step and the only thing blocking U1. Current state, verified 2026-12-21:
+The four ops jobs lack `report_delivery` settings: `8b552c559662` (Paperless, topic 3),
+`a94c7cf8cbf7` (pi.hole, topic 107), `c88172d74b6b` (session sweep, topic 1) and
+`42c2c7f799f0` (Docker hygiene, topic 107), all under `telegram:-1003777905790`.
+The profile-bound `local_build_owners.lookup()` gate still assigns their custody through
+`_exclusive_build_result()`. All four provider rules and four legacy bindings match this tuple:
+`{"platform":"report-provider","chat_id":"wallabag","thread_id":"","scope_id":"","user_id":"","user_id_alt":"","transport":"exclusive"}`.
+Keep the owner gate and tuple until the owner migrates both data files together. Without the
+coordinated migration the jobs can resume native Telegram delivery.
 
-- `agent/report_delivery.py:211` — `if dict(envelope.target).get('transport') == 'exclusive':`
-  is still there. This is the B-in-A branch Phase 1 flagged; U1 is not clean until it goes.
-- `cron/scheduler_delivery.py:1861` — `_exclusive_build_result()` still present.
-- `cron/scheduler_delivery.py:1896` — `from cron.local_build_owners import lookup` still present.
-- `cron/local_build_owners.py` (13 lines) still present: a hard-coded sha256(home+job_id) → owner
-  allowlist for 4 jobs.
-- `tests/cron/test_report_delivery_integration.py:116` still monkeypatches
-  `sys.modules["build_wallabag_ingress"] = None`, vestigial now that the module is deleted.
-  Harmless as a "no legacy import" guard, but worth cleaning up.
+The plugin already reads the `exclusive_control` marker directory. The production
+`report_delivery/lanes.db` did not exist when checked on 2026-12-21. The historical
+synthetic-target rows are fixtures, including eight accepted rows in
+`~/.hermes/cache/scratch/tmpmvac6l7g/report_delivery/lanes.db`. Keep F7 as a format guarantee.
 
-### Three coordinated migrations, not one code change
+### D5.2 steps 1–3 complete
 
-The ADR (D3) describes this as a code change plus a byte-compatibility constraint. Executing it
-surfaces **two live data migrations the plan does not account for**. Land the code without them
-and behavior changes *silently* — no error, just wrong delivery.
+Hermes validates `options.exclusive: true` for replace delivery, skips native resolution,
+and claims custody per profile, producer and event. The existing owner lookup still uses
+the legacy tuple. An explicitly configured exclusive cron job uses `platform: report-provider`,
+`chat_id: <job_id>`, and empty remaining target fields. Lane keys and payload serialization
+are unchanged. Plugin commit `f6fff3b` enforces exclusive rules, control markers, legacy
+bindings and attachment refusal while preserving the historical outbox owner record.
+Use that plugin revision with the new Hermes code. Linux verification passed 308 Hermes
+tests and 28 plugin tests via `scripts/run_tests.sh`.
 
-#### (a) The 4 ops jobs carry NO `report_delivery` settings today
+### Owner gate and remaining sequence
 
-Verified in `~/.hermes/cron/jobs.json` (re-checked 2026-12-21, still `None`):
-
-| job id | name | deliver | report_delivery |
-| --- | --- | --- | --- |
-| `8b552c559662` | Paperless Inbox Refinement | `telegram:-1003777905790:3` | **None** |
-| `a94c7cf8cbf7` | pi.hole Monthly Safeguarded Update | `telegram:-1003777905790:107` | **None** |
-| `c88172d74b6b` | Session artifact sweep (daily) | `telegram:-1003777905790:1` | **None** |
-| `42c2c7f799f0` | Docker Image Hygiene (s2h.home) | `telegram:-1003777905790:107` | **None** |
-
-Their exclusivity is **entirely synthesized at runtime** by `_exclusive_build_result()` plus
-`local_build_owners.lookup()`. D3's "the 4 ops jobs become pure data" is a **live jobs.json
-migration** and a prerequisite, not a cleanup.
-
-**Hazard:** delete the `lookup()` gate before these records carry settings and all four jobs fall
-through to plain native Telegram delivery — messaging the chat again instead of taking durable
-custody. Silent; visible only as "why is this posting to Telegram again".
-
-#### (b) The plugin's rules and bindings are keyed on the target D3 deletes
-
-`~/.hermes/config.yaml` → `plugins.entries.wallabag-delivery.settings` holds 4 `provider_rules`
-and 4 `legacy_bindings`, **every one** keyed on:
-```json
-{"platform": "report-provider", "chat_id": "wallabag", "thread_id": "",
- "scope_id": "", "user_id": "", "user_id_alt": "", "transport": "exclusive"}
-```
-`provider.py` matches on **exact** target equality (`rule["target"] == target`; `provider_payload`
-requires `matches == [expected]`). D3 kills exactly this tuple and the magic `transport` string.
-
-**Hazard:** once core stops emitting it, all 8 entries stop matching, `admit()` falls through to
-`Admission(action="continue")`, and native delivery resumes for every exclusive job — no error
-anywhere. Migrate the config in the same cutover as the code.
-
-Also `exclusive_control: /home/scoot/.config/build-wallabag/routes` — the control-marker directory.
-`provider.py` already reads `settings['exclusive_control']`, so that half is done.
-
-#### (c) The lanes.db constraint is about fixtures, not live custody
-
-D3 calls lane-key/`_payload()` byte-compatibility **hard** so "existing lanes.db rows remain
-replayable". Verified: **there is no production `lanes.db`.** `~/.hermes/report_delivery/` does not
-exist. The only ones are `~/.hermes/cache/scratch/tmpmvac6l7g/report_delivery/lanes.db` (8 rows,
-`alternate='accepted'`/`native='pending'`, synthetic `*:fixture:*` ids) and three fixture copies
-under `~/.hermes/profiles/coder/cache/scratch/diag-sandbox-r3/proof/roots/`.
-
-So there is no live custody to migrate — the risk is lower than the ADR implies. **Write F7 anyway**:
-the constraint is still correct as a format guarantee, and those scratch rows are the only concrete
-examples of the old shape. "No production data" is not a reason to skip the fixture.
-
-### Sequencing
-
-1. Add the reserved `options.exclusive` setting + validation in `agent/report_delivery.py` (core
-   validates the reserved key; plugin validates that only its own rules use it).
-2. Generalize `_attempt()` at line 211: replace the `transport == 'exclusive'` special case with
-   the settings-driven mechanism — skip resolution, two-phase claim/reconcile keyed on
-   `(home, producer, event_id)`, prior-native-lane guard, `accepted`+`external_key` finalizes.
-   **Keep lane-key derivation and `_payload()` byte-identical.**
-3. Move the attachment refusal plugin-side (`admit` sees `envelope.attachments` → `retry`).
-4. Migrate the plugin config (8 entries) **and** the 4 jobs.json records — **together**.
-5. Only then delete `_exclusive_build_result()`, `cron/local_build_owners.py`, and the
-   `local_build_owners` import at `scheduler_delivery.py:1896`.
+4. With explicit owner sign-off, migrate the eight plugin entries in `~/.hermes/config.yaml`
+   and four jobs in `~/.hermes/cron/jobs.json` together.
+5. Then delete `_exclusive_build_result()`, `cron/local_build_owners.py`, and the scheduler
+   import. Steps 4 and 5 must not be separated by a deploy.
 6. Write fixtures F7/F8/F9 (D6) and clean up the vestigial monkeypatch.
-
-Steps 1–3 are safe to land independently. **Steps 4 and 5 must not be separated by a deploy.**
-
-### Owner constraint for this step
-
-D5.2 touches live delivery. Do steps 1–3 autonomously, but **stop before step 4** — the
-config/jobs.json migration is the owner's to run, with the owner watching. Do not edit
-`~/.hermes/config.yaml` or `~/.hermes/cron/jobs.json` without explicit sign-off.
 
 ## Then Phase 4 (nothing written yet)
 

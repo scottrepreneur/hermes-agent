@@ -115,10 +115,28 @@ def test_native_uncertain_is_held_not_repeated(tmp_path):
         rd.start_native(rd.prepare(settings("copy"), envelope(tmp_path)))
 
 
+def test_exclusive_and_native_claims_fence_each_other(tmp_path):
+    native = rd.prepare(settings("copy"), envelope(tmp_path))
+    assert rd.start_native(native)
+    provider = Provider()
+    rd.register_provider(provider, scope=str(tmp_path))
+    exclusive = {**settings(), "options": {"exclusive": True}}
+    assert rd.prepare(exclusive, envelope(tmp_path, target="b")).action == "retry"
+    assert not provider.calls
+
+    assert rd.prepare(exclusive, envelope(tmp_path, "2", "b")).action == "accepted"
+    assert rd.prepare(exclusive, envelope(tmp_path, "2", "c")).action == "retry"
+    native = rd.prepare(settings("copy"), envelope(tmp_path, "2"))
+    with pytest.raises(rd.ReportDeliveryRetry):
+        rd.start_native(native)
+
+
 def test_settings_are_bounded_and_rollback():
     assert rd.validate_settings(None)["mode"] == "default"
     for bad in [
         {"mode": "weird"},
+        {"mode": "replace", "provider": "fake", "options": {"exclusive": 1}},
+        {"mode": "copy", "provider": "fake", "options": {"exclusive": True}},
         {"mode": "replace", "provider": "", "options": {}},
         {"mode": "default", "provider": "fake", "options": {}},
         {"mode": "copy", "provider": "fake", "options": {"big": "x" * 17000}},
