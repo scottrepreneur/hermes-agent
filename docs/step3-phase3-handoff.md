@@ -315,9 +315,11 @@ The legacy lane's key still matches the legacy derivation, and the new core deri
 key for the new target — so the old row is orphaned, not collided with. F7's byte-compatibility
 constraint held against real production data, not just synthetic fixtures.
 
-**Test residue left behind:** Paperless doc 1673 was processed by the job (title rewritten, tag
-6 → 152 `test`, document_type 12) and one Wallabag inbox entry plus one durable claim dotfile were
-created. Claims are never auto-removed. Doc 1673 is safe to delete.
+**Test residue:** Paperless doc 1673 was processed by the job (title rewritten, tag 6 → 152 `test`,
+document_type 12), then **deleted at the owner's instruction** (HTTP 204; the archive is back to
+1648 documents). One Wallabag inbox entry and one durable claim dotfile remain by design — claims
+are never auto-removed, they are inert dotfiles the consumer ignores, and the entry is the custody
+record this run was meant to create.
 
 ### Move B history (prepared, then executed)
 
