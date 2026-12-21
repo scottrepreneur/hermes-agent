@@ -264,7 +264,33 @@ The stale `.git/hermes-update-*` marker (Nov 20, `ea2c08466`) makes the gateway 
 "interrupted update" warning at startup. Pre-existing and unrelated to this cutover; the gateway
 starts and serves normally regardless.
 
-### Move B is PREPARED but NOT executed
+### Move B is DONE (2026-12-21)
+
+Executed in one window after move A was confirmed. Live checkout `patched` is now at
+**`bf6191f8fda`** (gate deleted), gateway pid 1291961, 0 restarts, no errors.
+
+Move A was confirmed **side-effect free** rather than by triggering a real job: the real
+`config.yaml` rules were run against the real core envelope shape with `admit_legacy` stubbed, so
+no Wallabag entry and no durable legacy-owner claim were created. All four jobs returned
+`accepted`. That was strictly better than a live job run, which would have done real inbox work
+and polluted the outbox.
+
+Both halves were verified *before* going live, in both directions:
+
+- legacy tuple + real config → `accepted` (move A)
+- new-core target + migrated config → `accepted` (move B)
+
+Live end state: 4 jobs carry `report_delivery` with `exclusive: true` and their per-job source;
+all 8 config entries retargeted to `chat_id: <job_id>`, `transport: ''`.
+
+Backups: `~/.hermes/config.yaml.pre-moveb-20261221_165321` and
+`~/.hermes/cron/jobs.json.pre-moveb-20261221_165321`. Recovery ref
+`patched-pre-step3-cutover-20261221_163801` → `c3a1272228f`.
+
+The config migration is a **surgical line edit**, not a YAML round-trip: re-dumping reflowed the
+1421-line file to 1457 lines. The line edit changes exactly 16 lines, all `chat_id`/`transport`.
+
+### Move B history (prepared, then executed)
 
 The code half is committed as **`f607b689c0`** (`cron: remove the local build-owner gate
 (MOVE B - DATA-GATED)`), which deletes `_exclusive_build_result()`, `cron/local_build_owners.py`
