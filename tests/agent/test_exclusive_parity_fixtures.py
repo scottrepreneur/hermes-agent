@@ -185,24 +185,19 @@ def _sibling(home, env, *, native="pending", alternate="pending", external_key=N
         (dict(native="pending", alternate="reconcile"), True),
         # An accepted sibling with a real external key IS durable custody: block.
         (dict(native="pending", alternate="accepted", external_key="k"), True),
-        # An accepted sibling with no external key is unfinalized, so the guard
-        # cannot confirm custody and lets the claim through. Exclusive lanes can
-        # never reach this state (prepare() retries a keyless accept), so it is
-        # only reachable from a non-exclusive replace lane. Pinned as current
-        # behavior, not endorsed: see the note below.
-        (dict(native="pending", alternate="accepted", external_key=None), False),
-        (dict(native="pending", alternate="accepted", external_key=""), False),
+        # A keyless accept is still a possible prior delivery. `external_key <> ''`
+        # is NULL-propagating in SQLite, so these used to slip past the guard;
+        # the predicate now tests the mode alone.
+        (dict(native="pending", alternate="accepted", external_key=None), True),
+        (dict(native="pending", alternate="accepted", external_key=""), True),
         (dict(native="pending", alternate="pending"), False),
     ],
 )
 def test_f9_sibling_lane_suppresses_a_second_exclusive_claim(tmp_path, sibling_state, blocked):
     """A prior/native lane for the same event blocks the exclusive claim.
 
-    Note the `external_key <> ''` term is NULL-propagating in SQLite, so an
-    accepted sibling with a NULL key does not match. That leaves a narrow window
-    where a non-exclusive replace lane accepted without a key does not suppress a
-    later exclusive claim for the same event. Reachable only via a mixed
-    copy/replace configuration; worth a decision before the config migration.
+    Any accepted sibling under replace mode suppresses the claim, whether or not
+    an external key was recorded — an accepted lane is a possible prior delivery.
     """
     home = str(tmp_path)
     env = envelope(home)

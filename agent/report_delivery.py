@@ -224,9 +224,12 @@ def _attempt(home, key, payload, settings):
             return Admission("retry")
         with _db(home) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # An accepted sibling is a possible prior delivery even when no external
+            # key was recorded, so test the mode alone: `external_key <> ''` is
+            # NULL-propagating and would let a keyless accept slip past the guard.
             if _sibling_lane(conn, key, """sibling.native IN ('sending','sent')
                 OR sibling.alternate = 'reconcile'
-                OR (sibling.alternate = 'accepted' AND sibling.external_key <> ''
+                OR (sibling.alternate = 'accepted'
                     AND json_extract(sibling.settings, '$.mode') = 'replace')"""):
                 return Admission("retry")
             if not conn.execute("UPDATE lanes SET alternate='reconcile' WHERE key=? AND alternate='pending' AND native='pending'", (key,)).rowcount:
@@ -271,7 +274,7 @@ def prepare(settings, envelope: ReportEnvelope) -> Ticket:
             )
             if settings["options"].get("exclusive"):
                 legacy = {**settings, "options": {k: v for k, v in settings["options"].items() if k != "exclusive"}}
-                conn.execute("UPDATE lanes SET settings=? WHERE key=? AND payload=? AND settings=? AND native='pending' AND (alternate<>'accepted' OR external_key<>'')",
+                conn.execute("UPDATE lanes SET settings=? WHERE key=? AND payload=? AND settings=? AND native='pending' AND NOT (alternate='accepted' AND COALESCE(external_key,'')<>'')",
                              (config, key, payload, json.dumps(legacy, sort_keys=True)))
             row = conn.execute(
                 "SELECT payload,settings,alternate FROM lanes WHERE key=?", (key,)
