@@ -264,10 +264,31 @@ The stale `.git/hermes-update-*` marker (Nov 20, `ea2c08466`) makes the gateway 
 "interrupted update" warning at startup. Pre-existing and unrelated to this cutover; the gateway
 starts and serves normally regardless.
 
-### Move B is NOT done
+### Move B is PREPARED but NOT executed
 
-Still pending and still atomic: the four `jobs.json` settings, the eight `config.yaml` rules,
-and the gate deletion. Next observation windows for move A's correctness, on the legacy tuple:
+The code half is committed as **`f607b689c0`** (`cron: remove the local build-owner gate
+(MOVE B - DATA-GATED)`), which deletes `_exclusive_build_result()`, `cron/local_build_owners.py`
+and the `lookup` import. Its commit message carries the deploy gate, since deploying that commit
+alone sends the four jobs back to native Telegram.
+
+The data half is scripted: **`scripts/migrate_wallabag_exclusive.py`**. Dry-run by default,
+`--apply` to write, timestamped backups of both files, and idempotent (a second run SKIPs).
+
+Verified against copies of the real files on 2026-12-21, **live files untouched**:
+
+- finds all 4 jobs and all 8 config entries, deriving each target from the job's own `job_id`;
+- `--apply` produces `chat_id: <job_id>`, `transport: ""` per job;
+- second run SKIPs everything;
+- **the migrated rule target is byte-identical to what the new core canonicalizes and emits for
+  each job** — checked by replicating `cron/report_delivery.py`'s seven-key canonicalization.
+
+Also landed separately as `61cd663da3` (safe to deploy independently of move B): the
+NULL-propagation fix in the sibling guard and the legacy-row migration.
+
+**Hold the live window until move A is confirmed.** No gated job has run since the restart, so
+stacking B on top would leave any breakage unattributable.
+
+Next observation windows for move A's correctness, on the legacy tuple:
 
 | job | next run (UTC) |
 | --- | --- |
