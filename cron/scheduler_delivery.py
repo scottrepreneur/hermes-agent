@@ -1826,8 +1826,6 @@ def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) ->
     """``_deliver_result`` outcome when no target resolved: None (not a failure) for ``local`` and
     origin-less ``origin`` (CLI jobs never capture an origin — a spurious error every run), else
     an error string carrying ``skipped`` (destinations whose platform plugin is not loaded)."""
-    from cron.scheduler_delivery import _normalize_deliver_value, _delivery_lane_value
-
     deliver_value = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
     if deliver_value == "local":
         return None
@@ -2007,19 +2005,6 @@ def _deliver_result(
         if (for_failure and target["platform"] != BOT_CHAT_PLATFORM
                 and not warning_notifications_enabled(target["platform"], user_cfg)):
             suppressed_targets += 1
-            continue
-        # Build: only the allowlisted resolved Signal target, after warning and media policies.
-        from build_wallabag_ingress import CRON, OPS, Conflict as _BuildConflict, cron as _enqueue_build_cron
-        try:
-            # Exclusive IDs are authorized only by the profile-bound early gate.
-            build_id = False if CRON.get(job.get('id')) in OPS else _enqueue_build_cron(
-                job, target, cleaned_delivery_content, for_failure)
-        except (OSError, ValueError, _BuildConflict) as exc:
-            delivery_errors.append(f"Build outbox admission failed ({type(exc).__name__}); see retained cron output")
-            continue
-        if build_id:
-            reached += 1
-            unverified_targets.append(f"Build outbox queued: {build_id} (Wallabag receipt pending)")
             continue
         from agent import report_delivery as reports
         if ((job.get("report_delivery") or {}).get("mode") in ("copy", "replace")

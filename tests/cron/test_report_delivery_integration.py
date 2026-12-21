@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -109,6 +110,13 @@ def test_replace_acceptance_suppresses_native_text_and_files(delivery_env):
         reports.Attachment("report.pdf", "application/pdf"),
     )
     assert lanes(env)[0][:2] == ("accepted", "pending")
+
+
+def test_configured_cron_admits_without_legacy_ingress(delivery_env, monkeypatch):
+    monkeypatch.setitem(sys.modules, "build_wallabag_ingress", None)
+    assert _deliver_result(job(), "Digest") is None
+    assert len(delivery_env.provider.calls) == 1
+    assert delivery_env.sent == []
 
 
 def test_failure_policy_suppresses_before_provider_hook(delivery_env):
