@@ -206,21 +206,42 @@ and the gate short-circuits first.
 | `config.yaml` rules → new shape | **breaks all 4 jobs** | **gate deletion** |
 | delete gate + `local_build_owners.py` | **breaks all 4 jobs** | config migration |
 
-So the atomic pair is **config.yaml migration + gate deletion**, not "steps 4 and 5". Correct order:
+So the atomic pair is **config.yaml migration + gate deletion**, not "steps 4 and 5".
 
-4. Stage `jobs.json` settings (inert while the gate exists).
-5. Cut the live core over to `80618d74ed` with the gate intact and `config.yaml` unchanged —
-   verify the four jobs still reach custody on the legacy tuple.
-6. **Atomic:** migrate the eight `config.yaml` entries **and** delete `_exclusive_build_result()`
-   (`cron/scheduler_delivery.py:1861`), `cron/local_build_owners.py`, and the `local_build_owners`
-   import at `scheduler_delivery.py:1896`. One deploy; no intermediate state.
+**Staging `jobs.json` early is unnecessary — drop it.** The stored settings only take effect once
+the gate is gone: with the gate present, `_exclusive_build_result()` overwrites `job['report_delivery']`
+wholesale, so the staged values are discarded. Since the settings must be in place *before* the gate
+deletion anyway, they belong **in** the atomic step, not ahead of it.
+
+Staging also is not quite inert. `cron/delivery_queue.py:349` sets `_report_delivery_replay = True`
+whenever `mode` is `copy`/`replace`, and `cron/report_delivery.py:273` skips the retry re-enqueue
+when that flag is set. So on the queue-drain retry path a staged job stops re-enqueuing. That is
+probably the *desired* behavior for a replace-mode job, but it is a behavior change, and it buys
+nothing early.
+
+Correct order — two moves, not three:
+
+**A. Cut the live core over to `80618d74ed` with the gate intact and `config.yaml` unchanged.**
+Safe and reversible: the gate still synthesizes the legacy tuple, which `config.yaml` still matches.
+Already covered by `tests/cron/test_local_exclusive.py` — its `legacy=True` case asserts
+`chat_id == 'wallabag'`, i.e. the legacy target survives on the new core. Verify the four jobs
+reach custody on the legacy tuple after the gateway restart.
+
+**B. One atomic deploy:** write the four `jobs.json` settings **and** migrate the eight `config.yaml`
+entries **and** delete `_exclusive_build_result()` (`cron/scheduler_delivery.py:1861`),
+`cron/local_build_owners.py`, and the `local_build_owners` import at `scheduler_delivery.py:1896`.
+No intermediate state.
 
 Note the new target shape is `chat_id: <job_id>` with `transport: ''` (core canonicalizes to all
 seven keys, blank-filling the rest), so the four rules must become **four distinct job-specific
 targets**, not one shared tuple.
 
-Steps 4–6 are coupled to the Phase 5 cutover and cannot be completed early: doing them ahead of it
-either does nothing or breaks delivery.
+Use the supported update API, not a hand edit: `cron/jobs.py:2111` validates `report_delivery` on
+update. Writes are atomic (tmp + `atomic_replace` + dir fsync) with a shrink-merge loop that merges
+rather than clobbers concurrent disk edits — but the gateway rewrites this file during ordinary runs,
+so prefer the API and re-read after writing.
+
+Both moves are Phase 5 cutover events and need owner sign-off. Phase 4 fixtures 1–6 do not exist yet.
 
 ### F7/F8/F9 status
 
