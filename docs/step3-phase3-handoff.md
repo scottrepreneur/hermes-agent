@@ -243,6 +243,38 @@ so prefer the API and re-read after writing.
 
 Both moves are Phase 5 cutover events and need owner sign-off. Phase 4 fixtures 1–6 do not exist yet.
 
+### Move A is DONE (2026-12-21)
+
+Executed with owner sign-off.
+
+- Live checkout `~/.hermes/hermes-agent`, branch `patched`: `c3a1272228f` → **`faf431f64b`**
+  (clean fast-forward, 11 commits).
+- Recovery ref: **`patched-pre-step3-cutover-20261221_163801`** → `c3a1272228f`.
+- `hermes-gateway.service` stopped cleanly (SIGTERM, pid 562772) and restarted on the new code
+  (pid 1285024, **0 restarts**, no errors from the new pid).
+- Linux verification in an isolated worktree: **320 passed / 0 failed** across the 12 suites.
+- `config.yaml` and `jobs.json` untouched; the 4 gated jobs still carry `report_delivery: None`.
+
+**Gotcha worth remembering:** running the suite from *inside* `~/.hermes/hermes-agent` produces
+6 spurious `home_io_guard` failures (`pm/environments.py` reads the real `~/.hermes/manifest.json`).
+The same commit passes in a `/tmp` worktree. Run delivery tests from an isolated checkout, not the
+live one, or you will chase a phantom regression.
+
+The stale `.git/hermes-update-*` marker (Nov 20, `ea2c08466`) makes the gateway print an
+"interrupted update" warning at startup. Pre-existing and unrelated to this cutover; the gateway
+starts and serves normally regardless.
+
+### Move B is NOT done
+
+Still pending and still atomic: the four `jobs.json` settings, the eight `config.yaml` rules,
+and the gate deletion. Next observation windows for move A's correctness, on the legacy tuple:
+
+| job | next run (UTC) |
+| --- | --- |
+| Paperless Inbox Refinement | 2026-12-22T04:00 |
+| Session artifact sweep | 2026-12-22T05:30 |
+| pi.hole / Docker hygiene | 2026-12-27T10:00 |
+
 ### F7/F8/F9 status
 
 - **F7** (lane byte-compatibility) and **F9** (generic prior-lane guard) are written in
