@@ -178,16 +178,72 @@ it replaces. `agent/report_delivery.py` grew 389 → 401 lines against base.
 The shrink resumes at **step 5**, when `_exclusive_build_result()` and `local_build_owners.py`
 are deleted. Judge the invariant across steps 4–6 as a unit, not per commit.
 
-### Remaining sequence
+### Remaining sequence — the ordering the brief had wrong
 
-4. **Owner gate.** With explicit sign-off, migrate the eight plugin entries in `~/.hermes/config.yaml`
-   and the four jobs in `~/.hermes/cron/jobs.json` **together**.
-5. Then delete `_exclusive_build_result()` (`cron/scheduler_delivery.py:1861`),
-   `cron/local_build_owners.py`, and the `local_build_owners` import at `scheduler_delivery.py:1896`.
-   **Steps 4 and 5 must not be separated by a deploy.**
-6. Write fixtures F7/F8/F9 (D6) and clean up the vestigial
-   `sys.modules["build_wallabag_ingress"]` monkeypatch at
-   `tests/cron/test_report_delivery_integration.py:116`.
+The earlier version of this brief said to migrate `config.yaml` + `jobs.json` together as step 4,
+then delete the gate as step 5. **That is unsafe.** The two halves of "step 4" have opposite timing
+requirements, proven against the plugin's own fixtures:
+
+```
+config.yaml has LEGACY tuple (today)   -> admit(legacy target) = accepted
+config.yaml MIGRATED to new shape      -> admit(legacy target) = retry
+```
+
+While the owner gate is present, core synthesizes the **legacy tuple** target at runtime and
+*overwrites* `job['report_delivery']` wholesale — so the jobs' stored settings are not what drives
+their behavior. Migrate `config.yaml` first and the old core keeps emitting the legacy tuple, no
+rule matches, and `f6fff3b` returns `retry` for unmatched exclusive. **All four jobs would stop
+delivering immediately.** (Note the failure mode is a silent retry loop, not the silent Telegram
+posting described in hazard (a) above — `f6fff3b` hardened that path.)
+
+Migrating `jobs.json` alone, by contrast, is **inert**: the old core ignores `options.exclusive`
+and the gate short-circuits first.
+
+| move | safe now? | must coincide with |
+| --- | --- | --- |
+| `jobs.json` settings | inert, harmless | nothing — stage early |
+| core cutover to `80618d74ed` | safe | gate still present, config unchanged |
+| `config.yaml` rules → new shape | **breaks all 4 jobs** | **gate deletion** |
+| delete gate + `local_build_owners.py` | **breaks all 4 jobs** | config migration |
+
+So the atomic pair is **config.yaml migration + gate deletion**, not "steps 4 and 5". Correct order:
+
+4. Stage `jobs.json` settings (inert while the gate exists).
+5. Cut the live core over to `80618d74ed` with the gate intact and `config.yaml` unchanged —
+   verify the four jobs still reach custody on the legacy tuple.
+6. **Atomic:** migrate the eight `config.yaml` entries **and** delete `_exclusive_build_result()`
+   (`cron/scheduler_delivery.py:1861`), `cron/local_build_owners.py`, and the `local_build_owners`
+   import at `scheduler_delivery.py:1896`. One deploy; no intermediate state.
+
+Note the new target shape is `chat_id: <job_id>` with `transport: ''` (core canonicalizes to all
+seven keys, blank-filling the rest), so the four rules must become **four distinct job-specific
+targets**, not one shared tuple.
+
+Steps 4–6 are coupled to the Phase 5 cutover and cannot be completed early: doing them ahead of it
+either does nothing or breaks delivery.
+
+### F7/F8/F9 status
+
+- **F7** (lane byte-compatibility) and **F9** (generic prior-lane guard) are written in
+  `tests/agent/test_exclusive_parity_fixtures.py` — 12 tests, green.
+  Verified non-vacuous: run against the pre-generalization core (`593495ae51`) **4 fail**, and the
+  failures are exactly the new-behavior ones (the sibling guard states and the settings upgrade).
+  The pure byte-compat assertions — key derivation and `_payload()` bytes — **pass against both**
+  cores, which is the point of a parity fixture.
+- **F8** (plugin-side attachment refusal) is already covered plugin-side by
+  `test_exclusive_requires_a_matching_replace_rule_and_refuses_attachments` in
+  `hermes-wallabag-delivery`, which asserts attachment → `retry`. No core fixture needed.
+- Still outstanding: the vestigial `sys.modules["build_wallabag_ingress"]` monkeypatch at
+  `tests/cron/test_report_delivery_integration.py:116`.
+
+### A gap F9 surfaced
+
+The sibling guard's `external_key <> ''` term is NULL-propagating in SQLite, so a sibling that is
+`accepted` with a **NULL** key does not match and does not suppress a later exclusive claim for the
+same event. Exclusive lanes can never reach that state (`prepare()` retries a keyless accept), so
+it is only reachable from a non-exclusive replace lane — i.e. a mixed copy/replace configuration.
+F9 pins the current behavior rather than endorsing it. Worth a decision before the config migration,
+not after.
 
 ## Then Phase 4 (nothing written yet)
 
