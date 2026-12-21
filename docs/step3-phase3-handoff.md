@@ -290,6 +290,35 @@ Backups: `~/.hermes/config.yaml.pre-moveb-20261221_165321` and
 The config migration is a **surgical line edit**, not a YAML round-trip: re-dumping reflowed the
 1421-line file to 1457 lines. The line edit changes exactly 16 lines, all `chat_id`/`transport`.
 
+### End-to-end confirmation (2026-12-21 17:07Z)
+
+The wiring checks above prove configuration, not outcome, so a real run was forced. The Paperless
+job suppresses ~94% of the time (4 delivered / 63 runs), so triggering it alone proved nothing —
+the first trigger returned `delivery_outcome = suppressed` and never reached `report_delivery`.
+A synthetic probe document (Paperless id 1673, tagged Inbox) gave it something to report.
+
+Result: **`delivery_outcome = delivered`**, Wallabag inbox 58 → 59 files, claims 1 → 2, lane rows
+1 → 2, and **nothing sent to Telegram**.
+
+`lanes.db` now holds both shapes side by side, which is the transition demonstrated in production
+data rather than fixtures:
+
+| lane | target | `settings.options` | when |
+| --- | --- | --- | --- |
+| `862ee8e4a91f` | `chat_id='wallabag'`, `transport='exclusive'` | `{job_id, source}` — no `exclusive` | 05:30Z, pre-move-B |
+| `b5632d8073eb` | `chat_id='8b552c559662'`, `transport=''` | `{exclusive: True, job_id, source}` | 17:07Z, post-move-B |
+
+Both `accepted / pending` with real external keys, and the new lane's `external_key`
+(`090a15ad1432…`) is the filename of the inbox entry it created.
+
+The legacy lane's key still matches the legacy derivation, and the new core derives a *different*
+key for the new target — so the old row is orphaned, not collided with. F7's byte-compatibility
+constraint held against real production data, not just synthetic fixtures.
+
+**Test residue left behind:** Paperless doc 1673 was processed by the job (title rewritten, tag
+6 → 152 `test`, document_type 12) and one Wallabag inbox entry plus one durable claim dotfile were
+created. Claims are never auto-removed. Doc 1673 is safe to delete.
+
 ### Move B history (prepared, then executed)
 
 The code half is committed as **`f607b689c0`** (`cron: remove the local build-owner gate
