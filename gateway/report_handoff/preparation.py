@@ -1,77 +1,53 @@
 """Producer-prepared, recipient-filtered handoffs for the generic report DTO.
 
 Only the already-authorized path intersection may disclose IDs, sizes or excerpts.
-Providers never receive paths, DB handles, or permission to read file contents.
+Providers receive only redacted excerpts and basename metadata.
 """
 
-import re
 import sqlite3
 from contextlib import closing
 from heapq import nlargest
 from pathlib import Path
 
-from agent.report_delivery import Summary
-
-_SUMMARY = re.compile(r"(?im)^#{1,4}\s*(summary|outcome|verdict|result|tl;?dr)\b.*$")
-
-
-def extract_summary(text, limit=1500):
-    match = _SUMMARY.search(text)
-    if match:
-        rest = text[match.end() :]
-        end = re.search(r"(?m)^#{1,4}\s", rest)
-        body = (rest[: end.start()] if end else rest).strip()
-        if body:
-            return body[:limit] + ("\n[truncated]" if len(body) > limit else "")
-    body = re.sub(r"(?m)^#\s.*\n+", "", text, count=1).strip()
-    return body[:limit] + ("\n[truncated]" if len(body) > limit else "")
+from agent import report_delivery as reports
+from agent.redact import redact_sensitive_text
 
 
 def prepare_handoff(paths, rows, root):
     """Pure authorization intersection before bounded producer file reads."""
     root = Path(root).resolve()
     allowed = {Path(p).resolve(): str(p) for p in paths[:20]}
-    files = []
+    excerpts = []
+    remaining = 200000
     details = {}
     # list_attachments is oldest-first. Historical rows must not consume the
     # output budget before the authorized intersection is known. Metadata scanning
     # performs no content reads; retain at most 20 newest eligible rows.
-    eligible = (row for row in rows
-                if Path(row.stored_path).resolve() in allowed
-                and Path(row.stored_path).resolve().is_relative_to(root)
-                and type(row.id) is int and row.id > 0 and row.size >= 0)
-    for row in nlargest(20, eligible, key=lambda row: (row.created_at, row.id)):
-        path = Path(row.stored_path).resolve()
+    resolved = ((row, Path(row.stored_path).resolve()) for row in rows)
+    eligible = (
+        (row, path) for row, path in resolved
+        if path in allowed and path.is_relative_to(root)
+        and type(row.id) is int and row.id > 0 and row.size >= 0
+    )
+    for row, path in nlargest(20, eligible, key=lambda item: (item[0].created_at, item[0].id)):
         details[allowed[path]] = {"id": row.id, "size": row.size}
-        files.append((row, path))
-    candidates = [
-        (r, p)
-        for r, p in files
-        if Path(r.filename).suffix.lower() in {".md", ".txt"} and 0 < r.size <= 200000
-    ]
-    preferred = [
-        (r, p)
-        for r, p in candidates
-        if any(
-            word in r.filename.lower()
-            for word in ("review", "summary", "report", "handoff")
-        )
-    ]
-    if not candidates:
-        return details, None
-    row, path = max(preferred or candidates, key=lambda item: item[0].created_at)
-    try:
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            text = extract_summary(stream.read(200000))
-    except OSError:
-        return details, None
-    return details, Summary(path.name, text) if text else None
+        if not remaining or path.suffix.lower() not in {".md", ".txt"} or not 0 < row.size <= 200000:
+            continue
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(remaining)
+        except OSError:
+            continue
+        remaining -= len(raw)
+        text = redact_sensitive_text(raw.decode("utf-8", errors="replace"), force=True, redact_url_credentials=True)
+        excerpts.append(reports.Summary(redact_sensitive_text(path.name, force=True), text))
+    return details, tuple(excerpts)
 
 
 def kanban_handoff(paths, board, task_id):
     """Read existing board metadata as producer, without materializing any board."""
     if not paths:
-        return {}, None
+        return {}, ()
     from hermes_cli import kanban_db as kb
 
     try:
@@ -82,4 +58,4 @@ def kanban_handoff(paths, board, task_id):
         return prepare_handoff(paths, rows, kb.attachments_root(board=board))
     except (OSError, sqlite3.Error, ValueError):
         # No metadata is safer than inferring an attachment or opening another board.
-        return {}, None
+        return {}, ()

@@ -722,10 +722,10 @@ class _KanbanNotification:
                 event_id = (f"{self.board_slug}:{self.task_id}:{ev.id}:{ev.kind}"
                             if getattr(ev, "id", None) and self.board_slug else "")
                 from gateway.report_handoff.preparation import kanban_handoff
-                details, summary = await asyncio.to_thread(
+                details, excerpts = await asyncio.to_thread(
                     kanban_handoff, paths, self.board_slug, self.task_id)
                 envelope = reports.make_envelope("kanban", event_id, target, msg, paths,
-                                                 attachment_details=details, summary=summary,
+                                                 attachment_details=details, handoff_excerpts=excerpts,
                                                  diagnostic=diagnostic_event(ev),
                                                  attributes={"board": self.board_slug, "task": self.task_id,
                                                              "event_seq": ev.id, "kind": ev.kind})

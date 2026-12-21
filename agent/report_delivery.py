@@ -50,6 +50,7 @@ class ReportEnvelope:
     diagnostic: bool
     attributes: tuple[tuple[str, str], ...] = ()
     summary: Summary | None = None
+    handoff_excerpts: tuple[Summary, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,7 @@ class Admission:
 
 
 class ReportDeliveryProvider(ABC):
-    """Trusted plugin admission only. No adapter, file contents or credentials passed."""
+    """Trusted plugin admission of authorized DTO data without adapter or path access."""
 
     @property
     @abstractmethod
@@ -183,6 +184,8 @@ def _payload(envelope):
     data = asdict(envelope)
     if data["summary"] is None:
         del data["summary"]
+    if not data["handoff_excerpts"]:
+        del data["handoff_excerpts"]
     for item in data["attachments"]:
         for key in ("id", "size"):
             if item[key] is None:
@@ -197,6 +200,7 @@ def _envelope(payload):
     data["attachments"] = tuple(Attachment(**item) for item in data["attachments"])
     if data.get("summary") is not None:
         data["summary"] = Summary(**data["summary"])
+    data["handoff_excerpts"] = tuple(Summary(**item) for item in data.get("handoff_excerpts", ()))
     return ReportEnvelope(**data)
 
 
@@ -352,7 +356,7 @@ def drain_pending(*, home=None, limit=20):
 
 def make_envelope(
     producer, event_id, target, text, paths=(), *, diagnostic=False, attributes=None,
-    attachment_details=None, summary=None
+    attachment_details=None, summary=None, handoff_excerpts=()
 ):
     """Build the public DTO only after callers have authorized targets and paths."""
     import mimetypes
@@ -366,6 +370,7 @@ def make_envelope(
         )
         for path in paths[:20]
     )
+    names = {a.name for a in attachments}
     return ReportEnvelope(
         1,
         hermes_home_key(),
@@ -379,5 +384,6 @@ def make_envelope(
         Summary(
             redact_sensitive_text(summary.name, force=True, redact_url_credentials=True),
             redact_sensitive_text(summary.text[:1512], force=True, redact_url_credentials=True),
-        ) if summary is not None and summary.name in {a.name for a in attachments} else None,
+        ) if summary is not None and summary.name in names else None,
+        tuple(item for item in handoff_excerpts if item.name in names),
     )

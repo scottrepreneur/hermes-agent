@@ -409,8 +409,9 @@ async def test_handoff_metadata_after_recipient_filter(notification_env, monkeyp
     assert await notice._send_event(event, 'Result') is True
     envelope = env.provider.calls[0][0]
     assert envelope.attachments[0].id == attachment_id
-    assert envelope.summary.name == 'review.md'
-    assert 'Safe excerpt' in envelope.summary.text
+    excerpt, = envelope.handoff_excerpts
+    assert excerpt.name == 'review.md'
+    assert '## Summary\nSafe excerpt' in excerpt.text
     raw = lanes(env)[0][2]
     assert 'DENIED EXCERPT' not in raw and 'synthetic-secret' not in raw
     assert str(denied) not in raw and allowed not in raw
