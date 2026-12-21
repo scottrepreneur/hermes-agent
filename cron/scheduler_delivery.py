@@ -1858,12 +1858,6 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
     return bool(cron_cfg.get("wrap_response", True))
 
 
-def _exclusive_build_result(job, source):
-    job["report_delivery"] = {"mode": "replace", "provider": "wallabag",
-                              "options": {"exclusive": True, "source": source, "job_id": job["id"]}}
-    return {"platform": "report-provider", "chat_id": "wallabag", "transport": "exclusive"}
-
-
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
@@ -1877,14 +1871,10 @@ def _deliver_result(
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     skipped: list = []
-    from cron.local_build_owners import lookup
-    exclusive_source = lookup(job.get("id"))
     settings = job.get("report_delivery") or {}
-    if exclusive_source is not None or (isinstance(settings.get("options"), dict)
-                                        and settings["options"].get("exclusive") is True):
+    if isinstance(settings.get("options"), dict) and settings["options"].get("exclusive") is True:
         from gateway.platforms.base import BasePlatformAdapter
-        target = (_exclusive_build_result(job, exclusive_source) if exclusive_source is not None
-                  else {"platform": "report-provider", "chat_id": job["id"]})
+        target = {"platform": "report-provider", "chat_id": job["id"]}
         media, text = BasePlatformAdapter.extract_media(content)
         errors, unverified = [], []
         ticket = _report_delivery_ticket(job, target, _redact_cron_payload(text, "delivery content"),
